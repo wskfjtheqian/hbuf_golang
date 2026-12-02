@@ -1,6 +1,8 @@
 package canal
 
 import (
+	"reflect"
+
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -39,6 +41,10 @@ func (h *LogEvent) OnDDL(header *replication.EventHeader, nextPos mysql.Position
 			SchemaName: node.Name.O,
 		})
 	case *ast.CreateTableStmt:
+		statement, err := logAstNode(reflect.ValueOf(node))
+		if err != nil {
+			return err
+		}
 		schema := node.Table.Schema.O
 		if schema == "" {
 			schema = string(queryEvent.Schema)
@@ -46,6 +52,10 @@ func (h *LogEvent) OnDDL(header *replication.EventHeader, nextPos mysql.Position
 		h.logFile.Rows = append(h.logFile.Rows, log.LogRow{
 			Action:     log.ActionCreateTable,
 			SchemaName: schema,
+			CreateTable: &log.LogCreateTable{
+				TableName: node.Table.Name.O,
+				Statement: statement,
+			},
 		})
 	case *ast.RenameTableStmt:
 		for _, table := range node.TableToTables {
@@ -55,10 +65,10 @@ func (h *LogEvent) OnDDL(header *replication.EventHeader, nextPos mysql.Position
 			}
 			h.logFile.Rows = append(h.logFile.Rows, log.LogRow{
 				Action:     log.ActionCreateTable,
-				SchemaName: "",
+				SchemaName: schema,
 				RenameTable: &log.LogRenameTable{
-					OldTable: table.OldTable.Name.O,
-					NewTable: table.NewTable.Name.O,
+					OldTableName: table.OldTable.Name.O,
+					NewTableName: table.NewTable.Name.O,
 				},
 			})
 		}
@@ -77,6 +87,10 @@ func (h *LogEvent) OnDDL(header *replication.EventHeader, nextPos mysql.Position
 	case *ast.CreateIndexStmt:
 	case *ast.DropIndexStmt:
 	case *ast.AlterTableStmt:
+		statement, err := logAstNode(reflect.ValueOf(node))
+		if err != nil {
+			return err
+		}
 		schema := node.Table.Schema.O
 		if schema == "" {
 			schema = string(queryEvent.Schema)
@@ -86,11 +100,14 @@ func (h *LogEvent) OnDDL(header *replication.EventHeader, nextPos mysql.Position
 			SchemaName: schema,
 			AlterTable: &log.LogAlterTable{
 				TableName: node.Table.Name.O,
+
+				Statement: statement,
 			},
 		})
+
 	}
 
-	hlog.Debug(hlog.NewContext(), "OnDDL %s %s", nextPos.String(), string(queryEvent.Query))
+	hlog.Debug(hlog.NewContext(), "OnDDL %s %T", nextPos.String(), stmt)
 	return nil
 }
 

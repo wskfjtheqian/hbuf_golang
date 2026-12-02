@@ -30,6 +30,12 @@ enum Action {
 
 }
 
+enum AlterAction {
+    AddColumn = 0
+
+
+}
+
 data LogFile {
     LogRow[] rows = 1
 }
@@ -46,10 +52,13 @@ data LogRow {
     LogTruncate? truncate = 5
 
     LogAlterTable? alter_table = 6
+
+    LogCreateTable? create_table = 7
 }
 
 data LogCreateTable {
     string table_name = 1
+
 
 }
 
@@ -67,8 +76,48 @@ data LogPosSynced {
     string pos = 1
 }
 
+
 data LogAlterTable {
     string table_name = 1
 
+    AlterAction action = 2
 
+    LogTableColumn column = 3
 }
+
+data LogTableColumn {
+    string name = 1
+
+    string type = 2
+
+    LogColumnArgs args = 3
+
+    bool nullable = 4
+
+    LogColumnDefault? default = 5
+
+    string? comment = 6
+}
+
+data LogColumnArgs {
+    int16 TypeCode = 1
+
+    // 长度或总精度，nil 表示省略。
+    int32? Length = 2
+
+    // 小数位数或小数秒精度，nil 表示省略。
+    int32? Scale = 3
+
+    uint32 Flags = 4
+
+    string Charset = 5
+
+    string Collation = 6
+}
+
+data LogColumnDefault {
+    bool is_expr = 1
+
+    string sql = 2
+}
+
