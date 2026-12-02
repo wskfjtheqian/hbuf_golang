@@ -2,7 +2,6 @@ package canal
 
 import (
 	"context"
-	"log/slog"
 	"sync"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -18,11 +17,11 @@ type masterInfo struct {
 
 	timestamp uint32
 
-	logger *slog.Logger
+	logger *hlog.Logger
 }
 
 func (m *masterInfo) Update(ctx context.Context, pos mysql.Position) {
-	hlog.Debug(ctx, "update master position %s", pos)
+	//m.logger.Debug(ctx, "update master position %s", pos)
 
 	m.Lock()
 	m.pos = pos
@@ -30,7 +29,7 @@ func (m *masterInfo) Update(ctx context.Context, pos mysql.Position) {
 }
 
 func (m *masterInfo) UpdateTimestamp(ctx context.Context, ts uint32) {
-	hlog.Debug(ctx, "update master timestamp %d", int64(ts))
+	//hlog.Debug(ctx, "update master timestamp %d", int64(ts))
 
 	m.Lock()
 	m.timestamp = ts
@@ -38,7 +37,7 @@ func (m *masterInfo) UpdateTimestamp(ctx context.Context, ts uint32) {
 }
 
 func (m *masterInfo) UpdateGTIDSet(ctx context.Context, gset mysql.GTIDSet) {
-	hlog.Debug(ctx, "update master gtid set %s", gset)
+	//hlog.Debug(ctx, "update master gtid set %s", gset)
 
 	m.Lock()
 	m.gset = gset

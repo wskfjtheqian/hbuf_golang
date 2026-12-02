@@ -1,0 +1,79 @@
+services:
+  mariadb:
+    image: mariadb:10.6
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456  # 设置root用户的密码
+    ports:
+      - "3406:3306"  # 映射主机端口到容器端口
+    volumes:
+      - ./data/mariadb:/var/lib/mysql  # 挂载数据卷到容器内
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --log-bin=mysql-bin --binlog-format=ROW --server-id=1 # 设置字符集和排序规则
+    networks:
+      default:
+        ipv4_address: 172.20.0.9
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456  # 设置root用户的密码
+    ports:
+      - "3407:3306"  # 映射主机端口到容器端口
+    volumes:
+      - ./data/mysql:/var/lib/mysql  # 挂载数据卷到容器内
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --log-bin=mysql-bin --binlog-format=ROW --server-id=1 # 设置字符集和排序规则
+    networks:
+      default:
+        ipv4_address: 172.20.0.10
+
+  doris-all:
+    image: apache/doris:3.0.8-all
+
+    # 💡 关键 1：在 Windows 上必须通过 ports 显式映射，不能使用 network_mode: "host"
+    ports:
+      - "9430:9030" # MySQL 协议连接端口 (FE) -> 你的 Go 引擎 JDBC 指向这里
+      - "8430:8030" # Web UI 端口 (FE)
+      - "8440:8040" # Stream Load 异步 Http 端口 (BE) -> 你的 Go 引擎上传指向这里
+    environment:
+      - TZ=UTC                  # 💡 保持 0时区 (UTC)
+      # 💡 关键：Doris BE 的 start_be.sh 默认会检查 swap（swapon -s）并在宿主机开启 swap 时拒绝启动。
+      #    但容器内 /proc/swaps 反映的是宿主机，无法也不应在容器里关闭宿主机 swap。
+      #    设 SKIP_CHECK_ULIMIT=true 可跳过该检查块（含 swap/max_map_count 检查），
+      #    从而既不用 swapoff 关宿主机 swap，也不需要 privileged 特权模式。
+      - SKIP_CHECK_ULIMIT=true
+    volumes:
+      # 💡 关键 2：Windows 下挂载目录建议使用相对路径，Docker Desktop 会自动处理权限
+      - ./data/doris/fe_meta:/opt/apache-doris/fe/doris-meta
+      - ./data/doris/be_storage:/opt/apache-doris/be/storage
+      - ./data/doris/logs:/opt/apache-doris/log
+    # 💡 覆盖镜像 ENTRYPOINT（原为 ["bash","entry_point.sh"]），在启动前先调低 FE 的 JVM 堆内存。
+    #    镜像默认 fe.conf 里 -Xmx8192m / -Xms8192m 会让 FE 一启动就预留 8G 堆，
+    #    与 BE 共抢 12G 容器限额导致 OOM。这里用 sed 降到 2G，从而无需再挂载 doris_fe.conf。
+    entrypoint: >-
+      bash -c "
+        sed -i 's/-Xmx8192m/-Xmx2048m/g; s/-Xms8192m/-Xms2048m/g' /opt/apache-doris/fe/conf/fe.conf &&
+        exec bash /usr/local/bin/entry_point.sh
+      "
+    # 💡 关键：不要用 privileged: true。特权容器内执行的 swapoff/sysctl 等命令会直接作用于宿主机，
+    #    这是之前"启动 Doris 关掉了宿主机 swap"的根因。Doris 的 entry_point 脚本并不需要特权模式。
+    # 💡 2. 修复 mem_limit 的缩进位置（移入 deploy 块中）
+    deploy:
+      resources:
+        limits:
+          memory: 12g
+    # 💡 BE 要求 max open file descriptors >= 60000，否则 start_be.sh 直接退出
+    ulimits:
+      nofile:
+        soft: 655350
+        hard: 655350
+    # 💡 关键：固定为 172.20.0.2 —— 必须与 BDB 复制组里记录的地址一致。
+    #    随意改动会导致 FE 以 "Existing node" 身份找不到 master，9030 端口不监听。
+    networks:
+      default:
+        ipv4_address: 172.20.0.2
+
+# 💡 所有服务使用静态 IP，避免容器重建后 IP 漂移。
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

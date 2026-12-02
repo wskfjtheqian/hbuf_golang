@@ -8,6 +8,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/utils"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/cdc/ddl"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
 )
@@ -169,9 +170,9 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 					return errors.Trace(err)
 				}
 			}
-			if len(nodes) > 0 {
+			_, createsSchema := stmt.(*ast.CreateDatabaseStmt)
+			if createsSchema || len(nodes) > 0 {
 				force = true
-				// Now we only handle Table Changed DDL, maybe we will support more later.
 				// 已解析的 stmt 直接透传，回调方无需对同一 SQL 二次解析。
 				if err = c.eventHandler.OnDDL(ev.Header, pos, e, stmt); err != nil {
 					return errors.Trace(err)
@@ -208,11 +209,11 @@ func (c *Canal) handleRowsEvent(ctx context.Context, e *replication.BinlogEvent)
 	if data == nil {
 		return errors.New("database is nil")
 	}
-	s, ok := (*data).Index[SchemaName(schemaName)]
+	s, ok := (*data).Index[ddl.SchemaName(schemaName)]
 	if !ok {
 		return errors.New("schema not found")
 	}
-	t, ok := s.Index[TableName(tableName)]
+	t, ok := s.Index[ddl.TableName(tableName)]
 	if !ok {
 		return errors.New("table not found")
 	}

@@ -13,8 +13,7 @@ type EventHandler interface {
 	// You need to clear the associated data like cache with the table.
 	// It will be called before OnDDL.
 	OnTableChanged(header *replication.EventHeader, schema string, table string) error
-	// OnDDL 的 stmt 是 handleEvent 中已解析的 AST 语句（完整数据结构），
-	// 回调方可直接复用，无需对同一 SQL 二次解析。
+	// OnDDL 在建库或表级 DDL 时触发，stmt 是已解析的 AST 语句。
 	OnDDL(header *replication.EventHeader, nextPos mysql.Position, queryEvent *replication.QueryEvent, stmt ast.StmtNode) error
 	OnRow(e *RowsEvent) error
 	OnXID(header *replication.EventHeader, nextPos mysql.Position) error

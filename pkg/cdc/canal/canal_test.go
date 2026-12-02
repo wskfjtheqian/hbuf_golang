@@ -1,15 +1,13 @@
 package canal_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/wskfjtheqian/hbuf_golang/pkg/cdc/canal"
-	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
 )
 
 const (
-	defaultMysqlHost = "127.0.0.1:3316"
+	defaultMysqlHost = "127.0.0.1:3406"
 	defaultDorisHost = "127.0.0.1:9130"
 	defaultLoadURL   = "http://127.0.0.1:8140/"
 	defaultMysqlUser = "root"
@@ -40,7 +38,7 @@ func TestCanal_GetMasterGTIDSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Log(set)
+	t.Log(set.String())
 }
 
 func TestCanal_GetDatabase(t *testing.T) {
@@ -70,21 +68,13 @@ func TestCanal_GetTableList(t *testing.T) {
 	t.Log(tables)
 }
 
-type EventHandler struct {
-	canal.DummyEventHandler
-}
-
-func (h *EventHandler) OnRow(event *canal.RowsEvent) error {
-	hlog.Error(context.Background(), "OnRow event: %s", event.String())
-	return nil
-}
-
 func TestCanal_Sync(t *testing.T) {
 	c := getCanal(t)
 	gtidSet, err := c.GetMasterGTIDSet(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.SetEventHandler(canal.NewLogEvent())
 
 	database, err := c.GetDatabase(t.Context())
 	if err != nil {
@@ -92,13 +82,10 @@ func TestCanal_Sync(t *testing.T) {
 	}
 	c.SetDatabase(database)
 
-	err = c.StartFromGTID(*gtidSet)
+	err = c.StartFromGTID(gtidSet)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	c.SetEventHandler(&EventHandler{})
-	go c.Run()
 
 	select {
 	case <-t.Context().Done():

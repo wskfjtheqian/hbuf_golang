@@ -1,4 +1,4 @@
-package canal
+package ddl
 
 import (
 	"io"

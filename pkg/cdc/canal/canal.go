@@ -16,6 +16,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/cdc/ddl"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
 )
@@ -26,7 +27,7 @@ var (
 	ErrExcludedTable        = errors.New("excluded table meta")
 )
 
-var systemSchemas = map[SchemaName]struct{}{
+var systemSchemas = map[ddl.SchemaName]struct{}{
 	"information_schema": {},
 	"performance_schema": {},
 	"mysql":              {},
@@ -38,8 +39,8 @@ func NewCanal(ctx context.Context) *Canal {
 		ctx:               ctx,
 		parser:            parser.New(),
 		eventHandler:      &DummyEventHandler{},
-		filterSchemaCache: make(map[SchemaName]bool),
-		filterTableCache:  make(map[TableName]bool),
+		filterSchemaCache: make(map[ddl.SchemaName]bool),
+		filterTableCache:  make(map[ddl.TableName]bool),
 	}
 }
 
@@ -49,7 +50,7 @@ type Canal struct {
 	conn         *client.Conn
 	parser       *parser.Parser
 	master       masterInfo
-	database     atomic.Pointer[Database]
+	database     atomic.Pointer[ddl.Database]
 	syncer       *replication.BinlogSyncer
 	delay        atomic.Uint32
 	eventHandler EventHandler
@@ -58,9 +59,9 @@ type Canal struct {
 	includeSchemas    []*regexp.Regexp
 	excludeTables     []*regexp.Regexp
 	includeTables     []*regexp.Regexp
-	filterSchemaCache map[SchemaName]bool
-	filterTableCache  map[TableName]bool
-	m                 sync.Mutex
+	filterSchemaCache map[ddl.SchemaName]bool
+	filterTableCache  map[ddl.TableName]bool
+	lock              sync.Mutex
 	connLock          sync.Mutex
 	filterSchemaLock  sync.RWMutex
 	filterTableLock   sync.RWMutex
@@ -178,7 +179,7 @@ func (c *Canal) SetGTID(ctx context.Context, gtId *mysql.GTIDSet) {
 	c.master.UpdateGTIDSet(ctx, *gtId)
 }
 
-func (c *Canal) GetMasterGTIDSet(ctx context.Context) (*mysql.GTIDSet, error) {
+func (c *Canal) GetMasterGTIDSet(ctx context.Context) (mysql.GTIDSet, error) {
 
 	cfg := c.cfg.Load()
 	if cfg == nil {
@@ -204,13 +205,13 @@ func (c *Canal) GetMasterGTIDSet(ctx context.Context) (*mysql.GTIDSet, error) {
 		return nil, herror.Wrap(err)
 	}
 
-	return &gTid, nil
+	return gTid, nil
 }
 
-func (c *Canal) SetDatabase(database *Database) {
+func (c *Canal) SetDatabase(database *ddl.Database) {
 	c.database.Store(database)
 }
-func (c *Canal) GetDatabase(ctx context.Context) (*Database, error) {
+func (c *Canal) GetDatabase(ctx context.Context) (*ddl.Database, error) {
 	db := c.database.Load()
 	if db != nil {
 		return db, nil
@@ -220,12 +221,12 @@ func (c *Canal) GetDatabase(ctx context.Context) (*Database, error) {
 		return nil, err
 	}
 
-	index := make(map[SchemaName]*Schema)
+	index := make(map[ddl.SchemaName]*ddl.Schema)
 	for _, schema := range list {
 		index[schema.Name] = schema
 	}
 
-	db = &Database{
+	db = &ddl.Database{
 		Index:   index,
 		Schemas: list,
 	}
@@ -234,27 +235,27 @@ func (c *Canal) GetDatabase(ctx context.Context) (*Database, error) {
 	return db, nil
 }
 
-func (c *Canal) GetSchemaList(ctx context.Context) ([]*Schema, error) {
+func (c *Canal) GetSchemaList(ctx context.Context) ([]*ddl.Schema, error) {
 	query := "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA"
 	rr, err := c.Execute(ctx, query)
 	if err != nil {
 		return nil, herror.Wrap(err)
 	}
-	schemas := make([]*Schema, 0)
+	schemas := make([]*ddl.Schema, 0)
 	for _, value := range rr.Values {
-		if len(value) == 0 || c.isSystemSchema(SchemaName(value[0].AsString())) {
+		if len(value) == 0 || c.isSystemSchema(ddl.SchemaName(value[0].AsString())) {
 			continue
 		}
-		list, err := c.GetTableList(ctx, SchemaName(value[0].AsString()))
+		list, err := c.GetTableList(ctx, ddl.SchemaName(value[0].AsString()))
 		if err != nil {
 			return nil, err
 		}
-		maps := make(map[TableName]*Table)
+		maps := make(map[ddl.TableName]*ddl.Table)
 		for _, table := range list {
-			maps[TableName(table.Name)] = table
+			maps[ddl.TableName(table.Name)] = table
 		}
-		schemas = append(schemas, &Schema{
-			Name:   SchemaName(value[0].AsString()),
+		schemas = append(schemas, &ddl.Schema{
+			Name:   ddl.SchemaName(value[0].AsString()),
 			Tables: list,
 			Index:  maps,
 		})
@@ -262,20 +263,20 @@ func (c *Canal) GetSchemaList(ctx context.Context) ([]*Schema, error) {
 	return schemas, nil
 }
 
-func (c *Canal) GetTableList(ctx context.Context, schema SchemaName) ([]*Table, error) {
+func (c *Canal) GetTableList(ctx context.Context, schema ddl.SchemaName) ([]*ddl.Table, error) {
 	// 只取基表：视图的 SHOW CREATE TABLE 返回 CREATE VIEW 语句，ParseTable 会返回 nil。
 	query := "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'"
 	rr, err := c.Execute(ctx, query, string(schema))
 	if err != nil {
 		return nil, herror.Wrap(err)
 	}
-	tables := make([]*Table, 0)
+	tables := make([]*ddl.Table, 0)
 	for _, value := range rr.Values {
 		if len(value) == 0 {
 			continue
 		}
 
-		table, err := c.GetTable(ctx, schema, TableName(value[0].AsString()))
+		table, err := c.GetTable(ctx, schema, ddl.TableName(value[0].AsString()))
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +288,7 @@ func (c *Canal) GetTableList(ctx context.Context, schema SchemaName) ([]*Table, 
 	return tables, nil
 }
 
-func (c *Canal) GetTable(ctx context.Context, schema SchemaName, name TableName) (*Table, error) {
+func (c *Canal) GetTable(ctx context.Context, schema ddl.SchemaName, name ddl.TableName) (*ddl.Table, error) {
 	query := "SHOW CREATE TABLE `" + string(schema) + "`.`" + string(name) + "`"
 	rr, err := c.Execute(ctx, query)
 	if err != nil {
@@ -306,13 +307,13 @@ func (c *Canal) GetTable(ctx context.Context, schema SchemaName, name TableName)
 }
 
 // isSystemSchema 判断是否为系统库。
-func (c *Canal) isSystemSchema(name SchemaName) bool {
-	_, ok := systemSchemas[SchemaName(strings.ToLower(string(name)))]
+func (c *Canal) isSystemSchema(name ddl.SchemaName) bool {
+	_, ok := systemSchemas[ddl.SchemaName(strings.ToLower(string(name)))]
 	return ok
 }
 
 // FilterSchema 过滤库：系统库与 exclude 优先排除；include 为空表示不限制，否则仅放行命中的库。
-func (c *Canal) FilterSchema(name SchemaName) bool {
+func (c *Canal) FilterSchema(name ddl.SchemaName) bool {
 	c.filterSchemaLock.RLock()
 	if val, ok := c.filterSchemaCache[name]; ok {
 		c.filterSchemaLock.RUnlock()
@@ -355,7 +356,7 @@ func (c *Canal) FilterSchema(name SchemaName) bool {
 }
 
 // FilterTable 过滤表：系统表与 exclude 优先排除；include 为空表示不限制，否则仅放行命中的表。
-func (c *Canal) FilterTable(table TableName) bool {
+func (c *Canal) FilterTable(table ddl.TableName) bool {
 	c.filterTableLock.RLock()
 	if val, ok := c.filterTableCache[table]; ok {
 		c.filterTableLock.RUnlock()
@@ -422,8 +423,8 @@ func (c *Canal) cancel() {
 
 func (c *Canal) Close(ctx context.Context) {
 	hlog.Info(ctx, "closing canal")
-	c.m.Lock()
-	defer c.m.Unlock()
+	c.lock.Lock()
+	defer c.lock.Unlock()
 
 	c.cancel()
 	c.syncer.Close()
@@ -464,10 +465,10 @@ func (c *Canal) prepareSyncer(config *Config) (*replication.BinlogSyncer, error)
 				return err
 			}
 
-			if !c.FilterSchema(SchemaName(event.Table.Schema)) {
+			if !c.FilterSchema(ddl.SchemaName(event.Table.Schema)) {
 				return nil
 			}
-			if !c.FilterTable(TableName(event.Table.Table)) {
+			if !c.FilterTable(ddl.TableName(event.Table.Table)) {
 				return nil
 			}
 

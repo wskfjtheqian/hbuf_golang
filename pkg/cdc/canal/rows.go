@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/go-mysql-org/go-mysql/replication"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/cdc/ddl"
 )
 
 type Action string
@@ -16,7 +17,7 @@ const (
 
 // RowsEvent is the event for row replication.
 type RowsEvent struct {
-	Table  *Table
+	Table  *ddl.Table
 	Action Action
 	// changed row list
 	// binlog has three update event version, v0, v1 and v2.
@@ -40,7 +41,7 @@ type RowsEvent struct {
 	ColumnCount int
 }
 
-func newRowsEvent(table *Table, action Action, rows [][]any, header *replication.EventHeader, tableMeta *replication.TableMapEvent) *RowsEvent {
+func newRowsEvent(table *ddl.Table, action Action, rows [][]any, header *replication.EventHeader, tableMeta *replication.TableMapEvent) *RowsEvent {
 	e := new(RowsEvent)
 
 	e.Table = table
@@ -87,7 +88,7 @@ func (r *RowsEvent) handleUnsigned() {
 			case int32:
 				// problem with mediumint is that it's a 3-byte type. There is no compatible golang type to match that.
 				// So to convert from negative to positive we'd need to convert the value manually
-				if value < 0 && r.Table.Columns[columnIdx].Type == "int" {
+				if value < 0 && r.Table.Columns[columnIdx].Type == ddl.TYPE_MEDIUM_INT {
 					r.Rows[i][columnIdx] = uint32(maxMediumintUnsigned + value + 1)
 				} else {
 					r.Rows[i][columnIdx] = uint32(value)
@@ -105,5 +106,9 @@ func (r *RowsEvent) handleUnsigned() {
 
 // String implements fmt.Stringer interface.
 func (r *RowsEvent) String() string {
-	return fmt.Sprintf("%s %s %v", r.Action, r.Table, r.Rows)
+	var tableName ddl.TableName
+	if r.Table != nil {
+		tableName = r.Table.Name
+	}
+	return fmt.Sprintf("%s %s %v", r.Action, tableName, r.Rows)
 }
