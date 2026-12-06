@@ -56,10 +56,17 @@ func logColumnToDorisType(col *ddl.Column) (string, string) {
 	case uint8(pmysql.TypeYear):
 		return "SMALLINT", ""
 	case uint8(pmysql.TypeVarchar), uint8(pmysql.TypeVarString), uint8(pmysql.TypeString):
+		// MySQL VARCHAR/CHAR 长度按字符计，Doris VARCHAR 按字节计：中文等
+		// 多字节字符会超限（如 varchar(512) 存 362 个汉字 = 1086 字节被过滤）。
+		// 长度放大 4 倍（UTF-8 单字符上限）并封顶 65533（Doris VARCHAR 上限）。
 		if args.Length == nil || *args.Length <= 0 {
 			return "VARCHAR", "(255)"
 		}
-		return "VARCHAR", "(" + strconv.Itoa(int(*args.Length)) + ")"
+		n := int64(*args.Length) * 4
+		if n > 65533 {
+			n = 65533
+		}
+		return "VARCHAR", "(" + strconv.FormatInt(n, 10) + ")"
 	case uint8(pmysql.TypeTinyBlob), uint8(pmysql.TypeBlob), uint8(pmysql.TypeMediumBlob), uint8(pmysql.TypeLongBlob):
 		// 文本类（有字符集）退化 STRING，二进制类退化 VARIANT。
 		if args.Charset == "" || args.Charset == "binary" {
