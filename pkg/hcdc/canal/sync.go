@@ -413,6 +413,9 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		}
 		c.dbLock.Unlock()
 
+		if !c.FilterSchema(node.Name.O) {
+			return nil
+		}
 		return c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 			Action:     ddl.ActionCreateSchema,
 			SchemaName: node.Name.O,
@@ -426,6 +429,9 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		}
 		c.dbLock.Unlock()
 
+		if !c.FilterSchema(node.Name.O) {
+			return nil
+		}
 		return c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 			Action:     ddl.ActionDropSchema,
 			SchemaName: node.Name.O,
@@ -435,7 +441,6 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		if schema == "" {
 			schema = string(e.Schema)
 		}
-
 		c.dbLock.Lock()
 		s := c.database.Map[schema]
 		if s == nil {
@@ -452,12 +457,17 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		}
 		c.dbLock.Unlock()
 
+		if !c.FilterSchema(schema) || !c.FilterTable(node.Table.Name.O) {
+			return nil
+		}
+
 		return c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 			Action:      ddl.ActionCreateTable,
 			SchemaName:  schema,
 			CreateTable: ParseCreateTable([]ast.StmtNode{node}),
 		})
 	case *ast.DropTableStmt:
+
 		for _, table := range node.Tables {
 			schema := table.Schema.O
 			if schema == "" {
@@ -465,6 +475,10 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 			}
 
 			c.removeTable(schema, table.Name.O)
+
+			if !c.FilterSchema(schema) || !c.FilterTable(table.Name.O) {
+				continue
+			}
 
 			if err := c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 				Action:     ddl.ActionDropTable,
@@ -486,6 +500,9 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 
 			// 内存结构与 CreateSql 快照中的表名同步更新（消费端以快照恢复结构）。
 			c.renameStructure(schema, oldName, newName)
+			if !c.FilterSchema(schema) || !c.FilterTable(oldName) || !c.FilterTable(newName) {
+				continue
+			}
 
 			if err := c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 				Action:     ddl.ActionRenameTable,
@@ -504,6 +521,11 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		if schema == "" {
 			schema = string(e.Schema)
 		}
+
+		if !c.FilterSchema(schema) || !c.FilterTable(node.Table.Name.O) {
+			return nil
+		}
+
 		return c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 			Action:     ddl.ActionTruncate,
 			SchemaName: schema,
@@ -514,6 +536,7 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		if schema == "" {
 			schema = string(e.Schema)
 		}
+
 		// 内存结构增量维护：CREATE INDEX 等价于 ALTER TABLE ADD INDEX。
 		// Action 枚举暂无索引创建操作，不落日志。
 		c.alterStructure(schema, node.Table.Name.O, func(stmt *ast.CreateTableStmt) bool {
@@ -528,6 +551,10 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		c.alterStructure(schema, node.Table.Name.O, func(stmt *ast.CreateTableStmt) bool {
 			return applyDropIndex(stmt, node.IndexName)
 		})
+
+		if !c.FilterSchema(schema) || !c.FilterTable(node.Table.Name.O) {
+			return nil
+		}
 		return c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
 			Action:     ddl.ActionDropIndex,
 			SchemaName: schema,
@@ -557,6 +584,10 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 		for _, spec := range node.Specs {
 			for _, row := range alterTableLogRows(schema, node.Table.Name.O, spec) {
 				row.AlterTable.CreateSql = createSql
+				if !c.FilterSchema(schema) || !c.FilterTable(node.Table.Name.O) {
+					continue
+				}
+
 				if err := c.eventHandler.OnDDL(ev, pos, e, row); err != nil {
 					return err
 				}
