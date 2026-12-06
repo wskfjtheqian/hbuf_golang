@@ -506,7 +506,7 @@ func (c *Canal) FilterTable(table string) bool {
 	}
 
 	for _, exclude := range c.excludeTables {
-		if exclude.MatchString(string(table)) {
+		if exclude.MatchString(table) {
 			c.filterTableCache[table] = false
 			return false
 		}
@@ -517,8 +517,8 @@ func (c *Canal) FilterTable(table string) bool {
 		return true
 	}
 	for _, include := range c.includeTables {
-		c.filterTableCache[table] = true
-		if include.MatchString(string(table)) {
+		if include.MatchString(table) {
+			c.filterTableCache[table] = true
 			return true
 		}
 	}

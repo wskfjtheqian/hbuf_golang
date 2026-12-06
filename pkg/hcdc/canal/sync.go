@@ -500,17 +500,52 @@ func (c *Canal) onDDL(ev *replication.EventHeader, pos mysql.Position, e *replic
 
 			// 内存结构与 CreateSql 快照中的表名同步更新（消费端以快照恢复结构）。
 			c.renameStructure(schema, oldName, newName)
-			if !c.FilterSchema(schema) || !c.FilterTable(oldName) || !c.FilterTable(newName) {
+
+			// 落日志条件只与 rename 后的过滤结果对齐：后续 DML 按 newName 过滤，
+			// DDL 落日志必须与之一致，避免「DML 同步而 Doris 无表」的错位。
+			if !c.FilterSchema(schema) || !c.FilterTable(newName) {
 				continue
 			}
-
+			if c.FilterTable(oldName) {
+				// 新旧表名都在同步范围：落 RenameTable，消费端原地改名。
+				if err := c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
+					Action:     ddl.ActionRenameTable,
+					SchemaName: schema,
+					RenameTable: &ddl.RenameTable{
+						OldTableName: oldName,
+						NewTableName: table.NewTable.Name.O,
+					},
+				}); err != nil {
+					return err
+				}
+				continue
+			}
+			// 表从排除范围 rename 进同步范围：Doris 侧无旧表，rename 无法执行，
+			// 改为落 CreateTable（重命名后的完整结构）建表，后续 DML 才能正常同步。
+			// 内存结构已在 renameStructure 中更新为 newName，从 CreateSql 重新解析
+			// 生成独立对象，与后续 DDL 演进不共享引用。
+			c.dbLock.Lock()
+			s := c.database.Map[schema]
+			var tbl *ddl.Table
+			if s != nil {
+				tbl = s.Map[newName]
+			}
+			c.dbLock.Unlock()
+			if tbl == nil || tbl.CreateSql == "" {
+				continue
+			}
+			stmts, _, err := c.parser.Parse(tbl.CreateSql, "", "")
+			if err != nil {
+				continue
+			}
+			create := ParseCreateTable(stmts)
+			if create == nil {
+				continue
+			}
 			if err := c.eventHandler.OnDDL(ev, pos, e, &ddl.Row{
-				Action:     ddl.ActionRenameTable,
-				SchemaName: schema,
-				RenameTable: &ddl.RenameTable{
-					OldTableName: oldName,
-					NewTableName: table.NewTable.Name.O,
-				},
+				Action:      ddl.ActionCreateTable,
+				SchemaName:  schema,
+				CreateTable: create,
 			}); err != nil {
 				return err
 			}
