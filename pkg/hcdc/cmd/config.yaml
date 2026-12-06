@@ -5,13 +5,13 @@ Canals:
     Password: "123456"            # 源库密码（纯数字需加引号）
     ServerID: 61100               # binlog 订阅 server-id（同源实例内唯一）
     Flavor: mariadb               # 源库类型：mariadb / mysql
-    IncludeDBs:                   # 同步的库（正则列表）
+    IncludeDBs: # 同步的库（正则列表）
       - "^game$"
       - "^game_in$"
       - "^game_usa$"
-    ExcludeDBs: []                # 排除的库（正则列表）
-    IncludeTables: []             # 同步的表（正则列表，空表示库内全部表）
-    ExcludeTables: []             # 排除的表（正则列表）
+    ExcludeDBs: [ ]                # 排除的库（正则列表）
+    IncludeTables: [ ]             # 同步的表（正则列表，空表示库内全部表）
+    ExcludeTables: [ ]             # 排除的表（正则列表）
     InstanceId: 1                 # 源实例 ID（日志文件名与位点归属）
     LogDir: ./logs                # 日志目录（canal 写入 / Doris 消费共用）
     BatchSize: 10000              # dump 全量每批行数（默认 10000，上限 100000）
@@ -25,3 +25,4 @@ Doris:
   LogDir: ./logs                  # 日志消费目录（与 canal 端同目录）
   SchemaPrefix: ""                # 目标库名前缀（源库名拼接该前缀作为目标库名）
   MaxBadConnRetries: 3            # ErrBadConn 重试次数
+  Params: "interpolateParams=true"     # SQL 参数

@@ -19,6 +19,7 @@ type Config struct {
 	SchemaPrefix      string        `yaml:"SchemaPrefix"`      // SchemaPrefix 目标库名前缀。同步到 Doris 时，源 MySQL 库名会拼接该前缀作为目标库名，
 	MaxBadConnRetries int           `yaml:"MaxBadConnRetries"` //ErrBadConn 重试次数（负数不合法）
 	ScanInterval      time.Duration `yaml:"ScanInterval"`      //日志目录扫描间隔（零值回退默认 1s，最小值 1s）
+	Params            string        `yaml:"Params"`
 }
 
 func (c *Config) Validate(ctx context.Context) bool {
@@ -53,6 +54,12 @@ func (c *Config) Validate(ctx context.Context) bool {
 		hlog.Error(ctx, "doris config loadURL is invalid: %s", c.LoadURL)
 		return false
 	}
+	if strings.TrimSpace(c.Params) != "" {
+		if _, err := url.ParseQuery(c.Params); err != nil {
+			hlog.Error(ctx, "doris config params is invalid: %s", c.Params)
+			return false
+		}
+	}
 	return true
 }
 
@@ -70,5 +77,6 @@ func (c *Config) Equal(other *Config) bool {
 		c.LogDir == other.LogDir &&
 		c.SchemaPrefix == other.SchemaPrefix &&
 		c.MaxBadConnRetries == other.MaxBadConnRetries &&
-		c.ScanInterval == other.ScanInterval
+		c.ScanInterval == other.ScanInterval &&
+		c.Params == other.Params
 }
