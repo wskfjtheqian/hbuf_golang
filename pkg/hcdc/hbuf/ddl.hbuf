@@ -1,0 +1,422 @@
+package go = "ddl"
+
+// FieldType 列类型分类，CDC 行解码使用。
+enum FieldType {
+    // tinyint, smallint, int, bigint, year
+    Number = 1
+
+    // float, double
+    Float = 2
+
+    // enum
+    Enum = 3
+
+    // set
+    Set = 4
+
+    // char, varchar, etc.
+    String = 5
+
+    // datetime
+    Datetime = 6
+
+    // timestamp
+    Timestamp = 7
+
+    // date
+    Date = 8
+
+    // time
+    Time = 9
+
+    // bit
+    Bit = 10
+
+    // json
+    Json = 11
+
+    // decimal
+    Decimal = 12
+
+    // mediumint
+    MediumInt = 13
+
+    // binary, varbinary
+    Binary = 14
+
+    // coordinates
+    Point = 15
+}
+
+enum Action {
+    //位置同步
+    PosSynced = 0
+
+    //创建模式
+    CreateSchema = 1
+
+    //创建表
+    CreateTable = 2
+
+    //重命名表
+    RenameTable = 3
+
+    //修改表
+    AlterTable = 4
+
+    //删除模式
+    DropSchema = 5
+
+    //截断表
+    Truncate = 6
+
+    //插入数据
+    Insert = 7
+
+    //更新数据
+    Update = 8
+
+    //删除数据
+    Delete = 9
+
+    //删除表
+    DropTable = 10
+
+    //删除索引（独立 DROP INDEX 语句）
+    DropIndex = 11
+}
+
+enum AlterAction {
+    //添加列
+    AddColumn = 0
+
+    //删除列
+    DropColumn = 1
+
+    //修改列（MODIFY / CHANGE）
+    ModifyColumn = 2
+
+    //重命名列
+    RenameColumn = 3
+
+    //修改列默认值（SET / DROP DEFAULT）
+    AlterColumn = 4
+
+    //删除索引
+    DropIndex = 5
+
+    //删除主键
+    DropPrimaryKey = 6
+
+    //重命名索引
+    RenameIndex = 7
+
+    //索引可见性
+    IndexInvisible = 8
+
+    //添加分区
+    AddPartitions = 9
+
+    //删除分区
+    DropPartition = 10
+
+    //清空分区
+    TruncatePartition = 11
+
+    //合并分区
+    CoalescePartitions = 12
+
+    //重组分区
+    ReorganizePartition = 13
+
+    //移除分区
+    RemovePartitioning = 14
+
+
+
+}
+
+// Args 保存具体的 MySQL 列类型及其声明参数。
+data Args {
+    uint8 type_code = 1
+
+    // 长度或总精度，nil 表示省略。
+    int32? length = 2
+
+    // 小数位数或小数秒精度，nil 表示省略。
+    int32? scale = 3
+
+    uint32 flags = 4
+
+    string charset = 5
+
+    string collation = 6
+}
+
+// ColumnDefault 保存 DEFAULT 的 SQL 及其类型。
+data ColumnDefault {
+    // DEFAULT 后的 SQL，包含所需的引号或括号。
+    string sql = 1
+
+    // 是否为函数调用等表达式。
+    bool is_expr = 2
+}
+
+// GeneratedColumn 保存生成列的表达式和存储方式。
+data GeneratedColumn {
+    // 生成列的计算表达式 SQL。
+    string expr = 1
+
+    // true 表示 STORED，false 表示 VIRTUAL。
+    bool stored = 2
+}
+
+// Column 一张表的列定义。
+data Column {
+    // 列名。
+    string name = 1
+
+    // CDC 解码使用的类型分类。
+    FieldType type = 2
+
+    // 列的排序规则，可能继承自表。
+    string collation = 3
+
+    // 具体的 MySQL 类型及其声明参数。
+    Args args = 4
+
+    // 列注释的原文。
+    string comment = 5
+
+    // 是否声明了 AUTO_INCREMENT。
+    bool is_auto = 6
+
+    // 是否为无符号类型，ZEROFILL 隐含 UNSIGNED。
+    bool is_unsigned = 7
+
+    // true 表示 NULL，false 表示 NOT NULL，nil 表示未声明。
+    bool? nullable = 8
+
+    // 默认值，nil 表示未声明 DEFAULT。
+    ColumnDefault? default_value = 9
+
+    // ON UPDATE 表达式，nil 表示未声明。
+    string? on_update_expr = 10
+
+    // 列定义中声明的 COLLATE 值，nil 表示未声明。
+    string? explicit_collation = 11
+
+    // 生成列定义，nil 表示未声明。
+    GeneratedColumn? generated = 12
+
+    // 列级键、约束及其他尚无专用字段的子句。
+    string[] extra_clauses = 13
+
+    // ENUM 的可选值，按声明顺序排列。
+    string[] enum_values = 14
+
+    // SET 的可选成员，按声明顺序排列。
+    string[] set_values = 15
+
+    // 定长 CHAR 的字符数或 BINARY 的字节数。
+    uint32 fixed_size = 16
+
+    // CHAR、VARCHAR 的最大字符数或 BINARY、VARBINARY 的最大字节数。
+    uint32 max_size = 17
+}
+
+// Index 一张表的索引定义。
+data Index {
+    string name = 1
+
+    string[] columns = 2
+
+    uint64[] cardinality = 3
+
+    uint64 none_unique = 4
+
+    bool visible = 5
+
+    // AST 还原的索引子句，保留前缀、表达式和索引选项。
+    string definition = 6
+
+    // 索引已包含在列定义中。
+    bool inline = 7
+}
+
+// PartitionInfo 一张表的分区结构，可还原为完整可执行的 PARTITION BY 子句。
+data Partition {
+    // 分区方法：RANGE/LIST/HASH/KEY；COLUMNS 语法带后缀（如 "RANGE COLUMNS"）。
+    string method = 1
+
+    // 分区表达式 SQL 文本（如 unix_timestamp(`create_time`)）；COLUMNS 语法为列名列表（如 `a`, `b`）。
+    string expression = 2
+
+    // HASH/KEY 分区的 PARTITIONS N 数量；0 表示未指定。
+    uint64 num = 3
+
+    // 各分区定义的 SQL 文本（含分区名与 VALUES 边界），按定义顺序。
+    string[] definitions = 4
+
+    // AST 还原的完整分区子句，保留分区算法和子分区。
+    string definition = 5
+}
+
+// Table 一张表的完整结构，可直接序列化供消费端重建。
+data Table {
+    string name = 1
+
+    Column[] columns = 2
+
+    Index[] indexes = 3
+
+    // 外键、检查等表级约束的 SQL。
+    string[] constraints = 4
+
+    // 引擎、默认字符集等表选项的 SQL。
+    string[] options = 5
+
+    Partition? partition = 6
+
+    // 主键列的列偏移。
+    int32[] pk_columns = 7
+
+    // 无符号列的列偏移。
+    int32[] unsigned_columns = 8
+
+    // 完整的表定义 SQL。
+    string create_sql = 9
+}
+
+// Schema 一个数据库的结构，包含多张表。
+data Schema {
+    string name = 1
+
+    Table?[] table = 2
+
+    Table?<string> map = 3
+}
+
+//Database
+data Database {
+    Schema?[] schema = 2
+
+    Schema?<string> map = 1
+}
+
+
+data File {
+    string start_gtid = 1
+
+    Row[] rows = 2
+}
+
+data Row {
+    Action action = 1
+
+    string schema_name = 2
+
+    RenameTable? rename_table = 3
+
+    PosSynced? pos_synced = 4
+
+    Truncate? truncate = 5
+
+    AlterTable? alter_table = 6
+
+    Table? create_table = 7
+
+    Insert? insert = 8
+
+    Update? update = 9
+
+    Delete? delete = 10
+
+    DropTable? drop_table = 11
+
+    DropIndex? drop_index = 12
+}
+
+data Rows {
+    string[] rows = 1
+}
+
+data UpdateRows {
+    string[] old_rows = 1
+
+    string[] new_rows = 2
+}
+
+data Update {
+    string table_name = 1
+
+    string[] columns = 2
+
+    UpdateRows[] rows = 3
+}
+
+data Insert {
+    string table_name = 1
+
+    string[] columns = 2
+
+    Rows[] rows = 3
+}
+
+data Delete {
+    string table_name = 1
+
+    string[] columns = 2
+
+    Rows[] rows = 3
+}
+
+data DropTable {
+    string table_name = 1
+}
+
+//独立 DROP INDEX 语句的日志。
+data DropIndex {
+    string table_name = 1
+
+    string index_name = 2
+}
+
+data RenameTable {
+    string old_table_name = 1
+
+    string new_table_name = 2
+}
+
+data Truncate {
+    string table_name = 1
+}
+
+data PosSynced {
+    string pos = 1
+}
+
+data AlterTable {
+    string table_name = 1
+
+    AlterAction action = 2
+
+    // 新增/修改类动作的完整列定义；DropColumn 仅承载列名、AlterColumn 仅承载列名与 Default，均为部分列描述，消费端不可据此重建完整表结构。
+    Column column = 3
+
+    // CHANGE COLUMN / RENAME COLUMN 的旧列名，DROP INDEX / RENAME INDEX 的旧索引名。
+    string? old_name = 4
+
+    // RENAME COLUMN 的新列名，RENAME INDEX 的新索引名。
+    string? new_name = 5
+
+    // INDEX INVISIBLE 的可见性，nil 表示未声明。
+    bool? visible = 6
+
+    // 分区类 ALTER 还原后的子句（分区定义/名称/数量）。
+    string? definition = 7
+
+    // 完整的表定义 SQL。
+    string create_sql = 8
+}
+

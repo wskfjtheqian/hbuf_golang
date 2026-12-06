@@ -2,127 +2,18 @@ package hcdc
 
 import (
 	"context"
-	"strings"
-	"sync/atomic"
-	"time"
+	"sort"
+	"sync"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/canal"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/doris"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
 )
 
-type InstanceId int64
-type Schema string
-type Table string
-type Column string
-type SchemaTable string
-type RawBytes []byte
-type Action int
-
-const (
-	Insert Action = iota
-	Update
-	Delete
-	Create
-	Alter
-	Drop
-	Truncate
-)
-
-func (a Action) String() string {
-	switch a {
-	case Insert:
-		return "insert"
-	case Update:
-		return "update"
-	case Delete:
-		return "delete"
-	case Create:
-		return "create"
-	case Alter:
-		return "alter"
-	case Drop:
-		return "drop"
-	case Truncate:
-		return "truncate"
-	default:
-		return "unknown"
-	}
-}
-
-// SyncStatus 表示 svc -> Doris 数据同步的运行状态。
-type SyncStatus int32
-
-const (
-	// SyncRunning 同步正常运行。
-	SyncRunning SyncStatus = iota
-	// SyncPaused 同步已暂停（通常是源表结构发生变化后自动暂停，等待人工确认并恢复）。
-	SyncPaused
-)
-
-func (s SyncStatus) String() string {
-	switch s {
-	case SyncRunning:
-		return "running"
-	case SyncPaused:
-		return "paused"
-	default:
-		return "unknown"
-	}
-}
-
-// SyncState 描述当前 svc -> Doris 同步状态快照。
-type SyncState struct {
-	Status     SyncStatus `json:"status"`     // 当前状态
-	Reason     string     `json:"reason"`     // 暂停原因
-	PausedAt   time.Time  `json:"pausedAt"`   // 暂停时间（零值表示未暂停）
-	Schema     Schema     `json:"schema"`     // 触发暂停的表结构变化所在库
-	Table      Table      `json:"table"`      // 触发暂停的表
-	InstanceId InstanceId `json:"instanceId"` // 触发暂停的实例 ID
-}
-
-type ColumnInfo struct {
-	Name     Column
-	Type     string
-	Args     string
-	Comment  string
-	KeyIndex int
-	IsNull   string
-	Default  *string
-	Action   string
-	OldName  Column
-	Charset  string // 源表列字符集（如 utf8mb4）。仅显式声明 CHARACTER SET 时非空：未声明或仅 COLLATE 时 parser 不回填，与 INFORMATION_SCHEMA.CHARACTER_SET_NAME（回填默认值）语义略有出入；数值类型/binary 归一化为空。Doris 原生 UTF-8 不消费，保留供审计与扩展（如转码）。
-	Unsigned bool   // 无符号整数列，用于重建 canal 表缓存时恢复 UnsignedColumns；Doris 建表不消费，仅随快照持久化。
-}
-
-func (i ColumnInfo) String() string {
-	return string(i.Name) + ":" + i.Type
-}
-
-type TableInfo struct {
-	Schema         Schema
-	Table          Table
-	Columns        []ColumnInfo
-	Index          map[Column]int
-	Keys           []Column
-	PartitionField Column // 分区字段名
-	PartitionType  string // 分区类型，目前主流为 "RANGE"
-	Action         Action
-}
-
-// TableSchemaVersion 是 cdc_record.table_schema 表的一行：某表自 (DDLFile, DDLPos)
-// 位点起生效的结构快照。续传时按「生效位点 <= 恢复位点」选取最新版本还原表结构。
-type TableSchemaVersion struct {
-	Schema  Schema
-	Table   Table
-	DDLFile string    // 结构生效的 binlog 文件
-	DDLPos  uint32    // 结构生效的 binlog 位点
-	Info    TableInfo // 该位点起生效的完整列结构
-}
-
 type Config struct {
-	Canals []CanalConfig `yaml:"Canals"` // Canal 配置
-	Doris  *DorisConfig  `yaml:"Doris"`  // Doris 配置
+	Canals []canal.Config `yaml:"Canals"`
+	Doris  *doris.Config  `yaml:"Doris"`
 }
 
 func (c *Config) Validate(ctx context.Context) bool {
@@ -164,159 +55,183 @@ func (c *Config) Equal(other *Config) bool {
 
 }
 
-type HCDC struct {
-	canal atomic.Pointer[[]*Canal]
-	doris atomic.Pointer[Doris]
-	cfg   *Config
+type Engine struct {
+	ctx  context.Context
+	cfg  *Config
+	lock sync.RWMutex
+
+	canals  map[canal.InstanceId]*canal.Canal
+	doris   *doris.Doris
+	monitor *canal.Monitor
 }
 
-func NewHCDC() *HCDC {
-	return &HCDC{}
+// NewEngine 构造同步引擎：源端 canal 装配与启动由 Start 完成，
+// Doris 端需在调用前完成 SetConfig（消费循环随之启动）。
+func NewEngine(ctx context.Context) *Engine {
+	return &Engine{
+		ctx:     ctx,
+		canals:  map[canal.InstanceId]*canal.Canal{},
+		doris:   doris.NewDoris(ctx),
+		monitor: canal.NewMonitor(),
+	}
 }
 
-func (h *HCDC) SetConfig(ctx context.Context, cfg *Config) error {
-	if h.cfg != nil && h.cfg.Equal(cfg) {
-		return nil
-	}
+// SetConfig 配置同步引擎：源端 canal 装配与启动由 Start 完成，
+func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
+	e.monitor = canal.NewMonitor()
 
-	if cfg == nil {
-		if h.doris.Load() != nil {
-			_ = h.doris.Load().Close()
-		}
-		h.doris.Store(nil)
-
-		canals := h.canal.Load()
-		if canals != nil {
-			for _, canal := range *canals {
-				canal.Close()
-			}
-		}
-		h.canal.Store(nil)
-		return nil
-	}
-
-	if !cfg.Validate(ctx) {
-		return herror.NewError("config validate failed")
-	}
-
-	doris := NewDoris(cfg.Doris)
-	err := doris.Open(ctx)
+	e.doris.SetMonitor(e.monitor)
+	err := e.doris.SetConfig(ctx, cfg.Doris)
 	if err != nil {
 		return err
 	}
-	h.doris.Store(doris)
 
-	canals := make([]*Canal, len(cfg.Canals))
-	for i, item := range cfg.Canals {
-		canals[i] = NewCanal(&item)
-		h.setCanalCall(ctx, canals[i])
-		err := canals[i].Open(ctx)
+	for _, item := range cfg.Canals {
+		c := canal.NewCanal(ctx)
+		c.SetMonitor(e.monitor)
+
+		position, err := e.doris.ReadLogPosition(ctx, item.InstanceId)
 		if err != nil {
-			for j := 0; j < i; j++ {
-				canals[j].Close()
+			return err
+		}
+
+		if len(position) > 0 {
+			id, err := mysql.ParseGTIDSet(item.Flavor, position)
+			if err != nil {
+				return err
 			}
-			_ = doris.Close()
+
+			database, err := e.doris.ReadLogDatabase(ctx, item.InstanceId, id)
+			if err != nil {
+				return err
+			}
+			c.SetDatabase(database)
+			c.SetGTID(id)
+		}
+		e.canals[item.InstanceId] = c
+		err = c.SetConfig(ctx, &item)
+		if err != nil {
 			return err
 		}
 	}
-	h.canal.Store(&canals)
 
-	doris.setInitialized()
+	e.cfg = cfg
 	return nil
 }
 
-func (h *HCDC) setCanalCall(ctx context.Context, canal *Canal) {
-	canal.setOnCreateSchema(func(ctx context.Context, schema Schema) error {
-		doris := h.doris.Load()
-		if doris == nil {
-			return nil
-		}
-		return doris.CreateSchema(ctx, schema)
-	})
+// Canal 返回指定源实例的 canal 句柄（Start 装配后可用），未装配返回 nil。
+func (e *Engine) Canal(instanceId canal.InstanceId) *canal.Canal {
+	e.lock.RLock()
+	defer e.lock.RUnlock()
+	return e.canals[instanceId]
+}
 
-	canal.setOnCreateTable(func(ctx context.Context, infos []TableInfo) error {
-		doris := h.doris.Load()
-		if doris == nil {
-			return nil
-		}
-		doris.ChangeTables(ctx, infos)
+// GetMetrics 返回指定源实例的监控快照（采集/上传吞吐、错误、DDL 等指标）。
+// 未指定实例时返回第一个登记的源实例（默认监控对象）的快照。
+func (e *Engine) GetMetrics(instanceId canal.InstanceId) canal.Snapshot {
+	if e.monitor == nil {
+		return canal.Snapshot{}
+	}
+	if instanceId == 0 {
+		return e.monitor.Snapshot()
+	}
+	return e.monitor.SnapshotOf(instanceId)
+}
+
+// InstanceInfo 源实例信息。
+type InstanceInfo struct {
+	InstanceId canal.InstanceId `json:"instanceId"` // 实例 ID
+	Host       string           `json:"host"`       // 数据库主机地址
+}
+
+// GetInstances 返回配置的全部源实例信息（按实例 ID 升序），供监控面板枚举实例。
+func (e *Engine) GetInstances() []InstanceInfo {
+	if e.cfg == nil {
 		return nil
-	})
-
-	canal.setOnGetPosition(func(ctx context.Context, instanceId InstanceId) (*SyncPosition, error) {
-		doris := h.doris.Load()
-		if doris == nil {
-			return nil, nil
-		}
-		return doris.GetPosition(ctx, instanceId)
-	})
-
-	canal.setOnLoadSchemas(func(ctx context.Context, instanceId InstanceId) (map[Schema]map[Table][]TableSchemaVersion, error) {
-		doris := h.doris.Load()
-		if doris == nil {
-			return nil, nil
-		}
-		return doris.LoadTableSchemas(ctx, instanceId)
-	})
-
-	canal.setOnSaveTableSchema(func(ctx context.Context, instanceId InstanceId, info TableInfo, pos mysql.Position) error {
-		doris := h.doris.Load()
-		if doris == nil {
-			return nil
-		}
-		return doris.SaveTableSchema(ctx, instanceId, info, pos)
-	})
-
-	doris := h.doris.Load()
-	doris.RegisterWorker(ctx, canal.worker)
-	// 采集端与上传端共享同一个监控器，便于聚合端到端指标。
-	canal.setMonitor(doris.monitor)
+	}
+	list := make([]InstanceInfo, 0, len(e.cfg.Canals))
+	for _, item := range e.cfg.Canals {
+		list = append(list, InstanceInfo{InstanceId: item.InstanceId, Host: item.Host})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].InstanceId < list[j].InstanceId })
+	return list
 }
 
-// Pause 暂停 svc -> Doris 的数据同步。MySQL -> svc 的采集不受影响，数据继续缓冲到本地文件。  若 doris 尚未初始化（未 SetConfig），则为无操作。
-func (h *HCDC) Pause(ctx context.Context, reason string) {
-	doris := h.doris.Load()
-	if doris == nil {
-		return
-	}
-	doris.Pause(ctx, reason)
+// PositionInfo 同步位点信息。
+type PositionInfo struct {
+	InstanceId    canal.InstanceId `json:"instanceId"`    // 源实例 ID
+	PersistedGtid string           `json:"persistedGtid"` // Doris 已持久化位点（位点表记录）
+	SyncedGtid    string           `json:"syncedGtid"`    // 内存同步位点（canal 当前 GTID）
 }
 
-// Resume 手动恢复 svc -> Doris 的数据同步。
-func (h *HCDC) Resume(ctx context.Context) {
-	doris := h.doris.Load()
-	if doris == nil {
-		return
+// GetPosition 返回指定源实例的位点信息：持久化位点从 Doris 位点表读取，同步位点
+// 为 canal 当前内存 GTID。未指定实例时使用默认监控对象（第一个登记的实例）。
+func (e *Engine) GetPosition(ctx context.Context, instanceId canal.InstanceId) (PositionInfo, error) {
+	instanceId = e.defaultInstance(instanceId)
+	info := PositionInfo{InstanceId: instanceId}
+	if instanceId == 0 {
+		return info, nil
 	}
-	doris.Resume(ctx)
+	persisted, err := e.doris.ReadLogPosition(ctx, instanceId)
+	if err != nil {
+		return info, err
+	}
+	info.PersistedGtid = persisted
+	if c := e.Canal(instanceId); c != nil {
+		info.SyncedGtid = c.SyncedGTIDSet().String()
+	}
+	return info, nil
 }
 
-// GetSyncState 返回当前 svc -> Doris 同步状态快照。
-func (h *HCDC) GetSyncState() SyncState {
-	doris := h.doris.Load()
-	if doris == nil {
-		return SyncState{Status: SyncRunning}
-	}
-	return doris.GetSyncState()
+// SnapshotOverview 建表快照统计总览。
+type SnapshotOverview struct {
+	InstanceId canal.InstanceId     `json:"instanceId"` // 源实例 ID
+	Total      int64                `json:"total"`      // 快照记录总数
+	Schemas    []doris.SnapshotStat `json:"schemas"`    // 各库快照统计
 }
 
-// GetMetrics 返回当前监控指标快照（采集/上传吞吐、延迟、错误、DDL、暂停事件等）。
-func (h *HCDC) GetMetrics() Snapshot {
-	doris := h.doris.Load()
-	if doris == nil {
-		return Snapshot{}
+// GetSnapshots 返回按库聚合的建表快照统计。instanceId 为 0 时汇总全部源实例
+// （Doris 模块不区分实例），否则只统计指定实例。
+func (e *Engine) GetSnapshots(ctx context.Context, instanceId canal.InstanceId) (SnapshotOverview, error) {
+	overview := SnapshotOverview{InstanceId: instanceId, Schemas: []doris.SnapshotStat{}}
+	stats, err := e.doris.ReadLogSnapshots(ctx, instanceId)
+	if err != nil {
+		return overview, err
 	}
-	return doris.monitor.Snapshot()
+	overview.Schemas = stats
+	for _, stat := range stats {
+		overview.Total += stat.RowCount
+	}
+	return overview, nil
 }
 
-// GetColumnType 获取列类型，处理 bitmap 类型的特殊注释。
-func GetColumnType(col *ColumnInfo) string {
-	if col.Type == "binary" || col.Type == "varbinary" || col.Type == "blob" || col.Type == "longblob" || col.Type == "mediumblob" {
-		if strings.Contains(col.Comment, "CustomType=Bitmap64") {
-			return "bitmap64"
-		} else if strings.Contains(col.Comment, "CustomType=Bitmap32") {
-			return "bitmap32"
-		}
+// defaultInstance 未指定实例时返回默认监控对象（第一个登记的实例）。
+func (e *Engine) defaultInstance(instanceId canal.InstanceId) canal.InstanceId {
+	if instanceId != 0 || e.monitor == nil {
+		return instanceId
 	}
-	return col.Type
+	return e.monitor.FirstInstanceId()
+}
+
+// GetDorisMetrics 返回 Doris 模块的汇总指标快照（全部源实例上传/积压求和），
+// 监控面板 Doris 模块不区分源实例。
+func (e *Engine) GetDorisMetrics() canal.Snapshot {
+	if e.monitor == nil {
+		return canal.Snapshot{}
+	}
+	return e.monitor.SnapshotTotal()
+}
+
+// GetDorisPositions 返回全部源实例在 Doris 位点表的持久化位点列表（按实例 ID
+// 升序），供监控面板 Doris 模块展示。
+func (e *Engine) GetDorisPositions(ctx context.Context) ([]PositionInfo, error) {
+	list, err := e.doris.ReadLogPositions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	positions := make([]PositionInfo, 0, len(list))
+	for _, item := range list {
+		positions = append(positions, PositionInfo{InstanceId: item.InstanceId, PersistedGtid: item.Gtid})
+	}
+	return positions, nil
 }

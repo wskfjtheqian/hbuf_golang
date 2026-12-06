@@ -1,0 +1,422 @@
+package canal
+
+import (
+	"math"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/ddl"
+)
+
+// Monitor 是 pkg/cdc 同步链路的内置监控器（参考 hcdc monitor.go）。
+// 采用「原子计数器 + 读写锁」实现，零第三方依赖，多 goroutine 并发安全。
+// 与 hcdc 单实例监控不同，pkg/cdc 支持多源实例：指标按 instanceId 分层统计，
+// 每个源实例可独立查询快照；第一个登记的实例为默认监控对象（Snapshot）。
+type Monitor struct {
+	// 启动时间与实例分层（实例指标惰性创建，map 只增不删）。
+	startedAt time.Time
+	mu        sync.RWMutex
+	instances map[InstanceId]*instanceMetrics
+
+	// 第一个登记的源实例：Snapshot 的默认对象。
+	firstSet atomic.Bool
+	firstId  atomic.Int64
+}
+
+// instanceMetrics 单个源实例的监控指标。
+type instanceMetrics struct {
+	// 采集端（MySQL -> 日志，即 LogEvent.OnRow/AppendInsert）
+	CaptureRows   atomic.Int64 // 累计采集行数
+	CaptureBytes  atomic.Int64 // 累计采集字节数
+	CaptureErrors atomic.Int64 // 采集失败次数
+
+	// 采集滞后：源库 binlog 事件时间戳与当前时间的差距（秒，最近值，由 Canal 主循环更新）。
+	replicationDelay atomic.Int64
+
+	// 上传端（日志 -> Doris，即 Doris.StreamLoad）
+	UploadRows    atomic.Int64 // 累计上传行数
+	UploadBytes   atomic.Int64 // 累计上传字节数
+	UploadFiles   atomic.Int64 // 累计上传文件数
+	UploadErrors  atomic.Int64 // 上传失败次数
+	UploadTotalMs atomic.Int64 // 上传累计耗时（毫秒）
+	uploadMaxMs   atomic.Int64 // 上传单次最大耗时（毫秒）
+
+	// DDL 结构变更
+	DDLCount    atomic.Int64 // 累计处理 DDL 次数
+	DDLErrors   atomic.Int64 // DDL 处理失败次数
+	CreateTable atomic.Int64 // 建表次数
+	AlterTable  atomic.Int64 // 改表次数
+	DropTable   atomic.Int64 // 删表次数
+
+	// 日志扫描与积压（消费端 ScanFile 更新）
+	ScanErrors     atomic.Int64 // 日志文件解析失败次数
+	pendingFiles   atomic.Int64 // 待消费日志文件数（最近一次扫描）
+	pendingBytes   atomic.Int64 // 待消费日志字节数（最近一次扫描）
+	oldestFileNano atomic.Int64 // 最老待消费文件的落盘时间戳（文件名 UnixNano，0 表示无积压）
+
+	// 最后活跃时间（Unix 秒，任一埋点均刷新）：用于区分实例死亡与空闲。
+	lastActive atomic.Int64
+}
+
+// NewMonitor 创建一个监控器，记录启动时间。
+func NewMonitor() *Monitor {
+	return &Monitor{
+		startedAt: time.Now(),
+		instances: make(map[InstanceId]*instanceMetrics),
+	}
+}
+
+// Register 登记源实例；首个登记的实例即默认监控对象（Snapshot 返回它的指标）。
+// 未显式登记时，首次埋点的实例自动成为默认对象。
+func (m *Monitor) Register(id InstanceId) {
+	m.ensure(id)
+	if m.firstSet.CompareAndSwap(false, true) {
+		m.firstId.Store(int64(id))
+	}
+}
+
+// FirstInstanceId 返回第一个登记的源实例 ID；未登记时返回 0。
+func (m *Monitor) FirstInstanceId() InstanceId {
+	if m == nil || !m.firstSet.Load() {
+		return 0
+	}
+	return InstanceId(m.firstId.Load())
+}
+
+// InstanceIds 返回已登记的源实例 ID 列表（升序，供监控每个源实例时枚举）。
+func (m *Monitor) InstanceIds() []InstanceId {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	ids := make([]InstanceId, 0, len(m.instances))
+	for id := range m.instances {
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// ensure 惰性创建并返回实例指标（map 只增不删，返回的指针终身有效）。
+func (m *Monitor) ensure(id InstanceId) *instanceMetrics {
+	m.mu.RLock()
+	im := m.instances[id]
+	m.mu.RUnlock()
+	if im != nil {
+		return im
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if im = m.instances[id]; im == nil {
+		im = &instanceMetrics{}
+		m.instances[id] = im
+	}
+	return im
+}
+
+// touch 刷新实例最后活跃时间（任一埋点均视为活跃信号）。
+func (m *Monitor) touch(im *instanceMetrics) {
+	im.lastActive.Store(time.Now().Unix())
+}
+
+// Remove 移除实例及其全部指标；若移除的是默认监控对象，则最小剩余实例接替。
+func (m *Monitor) Remove(id InstanceId) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	delete(m.instances, id)
+	m.mu.Unlock()
+	if m.firstSet.Load() && m.firstId.Load() == int64(id) {
+		m.reselectFirst()
+	}
+}
+
+// Reset 清零实例指标（保留实例登记与默认对象身份），供实例重连后重新统计。
+func (m *Monitor) Reset(id InstanceId) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.instances[id] = &instanceMetrics{}
+	m.mu.Unlock()
+}
+
+// reselectFirst 重新选择默认监控对象（最小剩余实例）；无剩余实例时清除默认对象，
+// 下一次埋点的实例自动成为默认对象。
+func (m *Monitor) reselectFirst() {
+	m.mu.RLock()
+	var first InstanceId
+	for id := range m.instances {
+		if first == 0 || id < first {
+			first = id
+		}
+	}
+	m.mu.RUnlock()
+	m.firstId.Store(int64(first))
+	if first == 0 {
+		m.firstSet.Store(false)
+	}
+}
+
+// Capture 记录采集指标（行数与转换后字节数）；首个埋点实例自动成为默认监控对象。
+func (m *Monitor) Capture(id InstanceId, rows, bytes int64) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	if m.firstSet.CompareAndSwap(false, true) {
+		m.firstId.Store(int64(id))
+	}
+	im.CaptureRows.Add(rows)
+	im.CaptureBytes.Add(bytes)
+	m.touch(im)
+}
+
+// CaptureError 记录一次采集失败。
+func (m *Monitor) CaptureError(id InstanceId) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.CaptureErrors.Add(1)
+	m.touch(im)
+}
+
+// ReplicationDelay 记录采集滞后（源库 binlog 事件时间戳与当前时间的差距秒数，
+// 最近值）。0 表示完全追上。
+func (m *Monitor) ReplicationDelay(id InstanceId, seconds int64) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.replicationDelay.Store(seconds)
+	m.touch(im)
+}
+
+// Backlog 记录消费端日志积压（待消费文件数与字节数，oldestUnixNano 为最老文件的
+// 落盘时间戳，0 表示无积压）。
+func (m *Monitor) Backlog(id InstanceId, files, bytes int64, oldestUnixNano int64) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.pendingFiles.Store(files)
+	im.pendingBytes.Store(bytes)
+	im.oldestFileNano.Store(oldestUnixNano)
+	m.touch(im)
+}
+
+// ScanError 记录一次日志文件扫描/解析失败。
+func (m *Monitor) ScanError(id InstanceId) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.ScanErrors.Add(1)
+	m.touch(im)
+}
+
+// Upload 记录一次成功上传（文件数、字节数、行数与耗时毫秒）。
+func (m *Monitor) Upload(id InstanceId, files, bytes, rows, ms int64) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.UploadFiles.Add(files)
+	im.UploadBytes.Add(bytes)
+	im.UploadRows.Add(rows)
+	im.UploadTotalMs.Add(ms)
+	for {
+		max := im.uploadMaxMs.Load()
+		if ms <= max || im.uploadMaxMs.CompareAndSwap(max, ms) {
+			break
+		}
+	}
+	m.touch(im)
+}
+
+// UploadError 记录一次上传失败。
+func (m *Monitor) UploadError(id InstanceId) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.UploadErrors.Add(1)
+	m.touch(im)
+}
+
+// DDL 记录一次 DDL 处理，按动作细分计数（其余 DDL 仅累计总数）。
+func (m *Monitor) DDL(id InstanceId, action ddl.Action) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.DDLCount.Add(1)
+	switch action {
+	case ddl.ActionCreateTable:
+		im.CreateTable.Add(1)
+	case ddl.ActionAlterTable:
+		im.AlterTable.Add(1)
+	case ddl.ActionDropTable:
+		im.DropTable.Add(1)
+	}
+	m.touch(im)
+}
+
+// DDLError 记录一次 DDL 处理失败。
+func (m *Monitor) DDLError(id InstanceId) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.DDLErrors.Add(1)
+	m.touch(im)
+}
+
+// Snapshot 返回监控器某一实例的不可变快照。
+type Snapshot struct {
+	InstanceId    InstanceId `json:"instanceId"`    // 源实例 ID
+	UptimeSeconds int64      `json:"uptimeSeconds"` // 运行时长（秒）
+
+	CaptureRows   int64 `json:"captureRows"`   // 累计采集行数
+	CaptureBytes  int64 `json:"captureBytes"`  // 累计采集字节数
+	CaptureErrors int64 `json:"captureErrors"` // 采集失败次数
+
+	ReplicationDelaySeconds int64 `json:"replicationDelaySeconds"` // 采集滞后秒数（源库位点时间 vs 当前，最近值）
+
+	UploadRows   int64 `json:"uploadRows"`   // 累计上传行数
+	UploadBytes  int64 `json:"uploadBytes"`  // 累计上传字节数
+	UploadFiles  int64 `json:"uploadFiles"`  // 累计上传文件数
+	UploadErrors int64 `json:"uploadErrors"` // 上传失败次数
+	UploadAvgMs  int64 `json:"uploadAvgMs"`  // 上传平均耗时（毫秒）
+	UploadMaxMs  int64 `json:"uploadMaxMs"`  // 上传最大耗时（毫秒）
+
+	DDLCount    int64 `json:"ddlCount"`    // 累计 DDL 次数
+	DDLErrors   int64 `json:"ddlErrors"`   // DDL 失败次数
+	CreateTable int64 `json:"createTable"` // 建表次数
+	AlterTable  int64 `json:"alterTable"`  // 改表次数
+	DropTable   int64 `json:"dropTable"`   // 删表次数
+
+	ScanErrors     int64 `json:"scanErrors"`     // 日志文件解析失败次数
+	PendingFiles   int64 `json:"pendingFiles"`   // 待消费日志文件数（最近一次扫描）
+	PendingBytes   int64 `json:"pendingBytes"`   // 待消费日志字节数（最近一次扫描）
+	PendingSeconds int64 `json:"pendingSeconds"` // 消费滞后秒数（最老待消费文件落盘时间 vs 当前，0 表示无积压）
+
+	LastActiveSeconds int64 `json:"lastActiveSeconds"` // 距离最后活跃的秒数（任一埋点均刷新）
+}
+
+// Snapshot 返回第一个登记的源实例（默认监控对象）的快照；无实例时返回零值。
+func (m *Monitor) Snapshot() Snapshot {
+	if m == nil || !m.firstSet.Load() {
+		return Snapshot{}
+	}
+	return m.SnapshotOf(InstanceId(m.firstId.Load()))
+}
+
+// SnapshotAll 返回全部实例的快照列表（按实例 ID 升序），供监控面板一次拉取。
+func (m *Monitor) SnapshotAll() []Snapshot {
+	if m == nil {
+		return nil
+	}
+	ids := m.InstanceIds()
+	snapshots := make([]Snapshot, 0, len(ids))
+	for _, id := range ids {
+		snapshots = append(snapshots, m.SnapshotOf(id))
+	}
+	return snapshots
+}
+
+// SnapshotOf 返回指定源实例的监控快照；实例不存在时返回零值。
+func (m *Monitor) SnapshotOf(id InstanceId) Snapshot {
+	if m == nil {
+		return Snapshot{}
+	}
+	m.mu.RLock()
+	im := m.instances[id]
+	m.mu.RUnlock()
+	if im == nil {
+		return Snapshot{}
+	}
+
+	now := time.Now()
+	uploadTotal := im.UploadTotalMs.Load()
+	uploadCount := im.UploadFiles.Load()
+	lastActive := im.lastActive.Load()
+	oldestNano := im.oldestFileNano.Load()
+
+	s := Snapshot{
+		InstanceId:              id,
+		UptimeSeconds:           int64(now.Sub(m.startedAt).Seconds()),
+		CaptureRows:             im.CaptureRows.Load(),
+		CaptureBytes:            im.CaptureBytes.Load(),
+		CaptureErrors:           im.CaptureErrors.Load(),
+		ReplicationDelaySeconds: im.replicationDelay.Load(),
+		UploadRows:              im.UploadRows.Load(),
+		UploadBytes:             im.UploadBytes.Load(),
+		UploadFiles:             uploadCount,
+		UploadErrors:            im.UploadErrors.Load(),
+		UploadMaxMs:             im.uploadMaxMs.Load(),
+		DDLCount:                im.DDLCount.Load(),
+		DDLErrors:               im.DDLErrors.Load(),
+		CreateTable:             im.CreateTable.Load(),
+		AlterTable:              im.AlterTable.Load(),
+		DropTable:               im.DropTable.Load(),
+		ScanErrors:              im.ScanErrors.Load(),
+		PendingFiles:            im.pendingFiles.Load(),
+		PendingBytes:            im.pendingBytes.Load(),
+	}
+	if uploadCount > 0 {
+		s.UploadAvgMs = uploadTotal / uploadCount
+	}
+	if oldestNano > 0 {
+		if seconds := now.Unix() - oldestNano/int64(time.Second); seconds > 0 {
+			s.PendingSeconds = seconds
+		}
+	}
+	if lastActive > 0 {
+		s.LastActiveSeconds = now.Unix() - lastActive
+	}
+	return s
+}
+
+// SnapshotTotal 返回全部实例的 Doris 侧汇总快照（上传/积压指标求和，耗时与
+// 积压时长取最大，活跃时间取最近），供监控面板 Doris 模块展示。
+func (m *Monitor) SnapshotTotal() Snapshot {
+	now := time.Now()
+	total := Snapshot{}
+	var uploadTotalMs, uploadFiles int64
+	var lastActive int64 = math.MaxInt64
+	for _, snap := range m.SnapshotAll() {
+		total.UploadRows += snap.UploadRows
+		total.UploadBytes += snap.UploadBytes
+		total.UploadFiles += snap.UploadFiles
+		total.UploadErrors += snap.UploadErrors
+		uploadTotalMs += snap.UploadAvgMs * snap.UploadFiles
+		uploadFiles += snap.UploadFiles
+		if snap.UploadMaxMs > total.UploadMaxMs {
+			total.UploadMaxMs = snap.UploadMaxMs
+		}
+		total.PendingFiles += snap.PendingFiles
+		total.PendingBytes += snap.PendingBytes
+		if snap.PendingSeconds > total.PendingSeconds {
+			total.PendingSeconds = snap.PendingSeconds
+		}
+		if snap.LastActiveSeconds > 0 && snap.LastActiveSeconds < lastActive {
+			lastActive = snap.LastActiveSeconds
+		}
+	}
+	if uploadFiles > 0 {
+		total.UploadAvgMs = uploadTotalMs / uploadFiles
+	}
+	if lastActive != math.MaxInt64 {
+		total.LastActiveSeconds = lastActive
+	}
+	if m != nil {
+		total.UptimeSeconds = int64(now.Sub(m.startedAt).Seconds())
+	}
+	return total
+}

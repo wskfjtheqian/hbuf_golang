@@ -1,125 +1,118 @@
 package canal
 
 import (
+	"context"
 	"crypto/tls"
-	"log/slog"
-	"math/rand"
 	"net"
-	"os"
+	"slices"
+	"strings"
 	"time"
 
-	"github.com/BurntSushi/toml"
-	"github.com/pingcap/errors"
-
-	"github.com/go-mysql-org/go-mysql/client"
-	"github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/go-mysql-org/go-mysql/utils"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
 )
 
+// Dialer 自定义拨号函数（与 go-mysql client.Dialer 同签名，避免对 client 包的依赖）。
+type Dialer func(ctx context.Context, network, address string) (net.Conn, error)
+
 type Config struct {
-	Addr     string `toml:"addr"`
-	User     string `toml:"user"`
-	Password string `toml:"password"`
-
-	Charset         string        `toml:"charset"`
-	ServerID        uint32        `toml:"server_id"`
-	Flavor          string        `toml:"flavor"`
-	HeartbeatPeriod time.Duration `toml:"heartbeat_period"`
-	ReadTimeout     time.Duration `toml:"read_timeout"`
-
-	// IncludeTableRegex or ExcludeTableRegex should contain database name.
-	// IncludeTableRegex defines the tables that will be included, if empty, all tables will be included.
-	// ExcludeTableRegex defines the tables that will be excluded from the ones defined by IncludeTableRegex.
-	// Only a table which matches IncludeTableRegex and dismatches ExcludeTableRegex will be processed
-	// eg, IncludeTableRegex : [".*\\.canal"], ExcludeTableRegex : ["mysql\\..*"]
-	//     this will include all database's 'canal' table, except database 'mysql'.
-	// Default IncludeTableRegex and ExcludeTableRegex are empty, this will include all tables
-	IncludeTableRegex []string `toml:"include_table_regex"`
-	ExcludeTableRegex []string `toml:"exclude_table_regex"`
-
-	// discard row event without table meta
-	DiscardNoMetaRowEvent bool `toml:"discard_no_meta_row_event"`
-
-	UseDecimal bool `toml:"use_decimal"`
-	ParseTime  bool `toml:"parse_time"`
-
-	TimestampStringLocation *time.Location
-
-	// SemiSyncEnabled enables semi-sync or not.
-	SemiSyncEnabled bool `toml:"semi_sync_enabled"`
-
-	// maximum number of attempts to re-establish a broken connection, zero or negative number means infinite retry.
-	// this configuration will not work if DisableRetrySync is true
-	MaxReconnectAttempts int `toml:"max_reconnect_attempts"`
-
-	// whether disable re-sync for broken connection
-	DisableRetrySync bool `toml:"disable_retry_sync"`
-
-	// whether the function WaitUntilPos() can use FLUSH BINARY LOGS
-	// to ensure we advance past a position. This should not strictly be required,
-	// and requires additional privileges.
-	DisableFlushBinlogWhileWaiting bool `toml:"disable_flush_binlog_while_waiting"`
-
-	// Set TLS config
-	TLSConfig *tls.Config
-
-	// Set Logger
-	Logger *slog.Logger
-
-	// Set Dialer
-	Dialer client.Dialer
-
-	// Set the hostname that is used when registering as replica. This is similar to `report_host` in MySQL.
-	// This will be truncated if it is longer than 255 characters.
-	Localhost string
-
-	// EventCacheCount is the capacity of the BinlogStreamer internal event channel.
-	// the default value is 10240.
-	// if you table contain large columns, you can decrease this value to avoid OOM.
-	EventCacheCount int
-
-	// FillZeroLogPos enables dynamic LogPos calculation for MariaDB.
-	// When enabled, automatically adds BINLOG_SEND_ANNOTATE_ROWS_EVENT flag
-	// to ensure correct position calculation in MariaDB 11.4+.
-	// Only works with MariaDB flavor.
-	FillZeroLogPos bool
+	Host                    string         `yaml:"Host"`                 //数据库主机地址
+	User                    string         `yaml:"User"`                 //数据库用户名
+	Password                string         `yaml:"Password"`             //数据库密码
+	IncludeSchemas          []string       `yaml:"IncludeDBs"`           //支持的库
+	ExcludeSchemas          []string       `yaml:"ExcludeDBs"`           //排除的库
+	IncludeTables           []string       `yaml:"IncludeTables"`        //支持的表
+	ExcludeTables           []string       `yaml:"ExcludeTables"`        //排除的表
+	ServerID                uint32         `yaml:"ServerID"`             //服务器ID
+	Charset                 string         `yaml:"Charset"`              //字符集
+	Flavor                  string         `yaml:"Flavor"`               //数据库类型
+	LogDir                  string         `yaml:"LogDir"`               //日志目录
+	InstanceId              InstanceId     `yaml:"InstanceId"`           //实例ID，日志文件名前缀
+	ParseTime               bool           `yaml:"ParseTime"`            //是否开启时间解析
+	TLSConfig               *tls.Config    `yaml:"-"`                    //TLS 安全连接配置（运行时字段，不参与 yaml 序列化）
+	UseDecimal              bool           `yaml:"UseDecimal"`           //是否用 decimal.Decimal 解析 DECIMAL 列（false 则用 float64）
+	Dialer                  Dialer         `yaml:"-"`                    //自定义拨号函数（运行时字段，不参与 yaml 序列化）
+	HeartbeatPeriod         time.Duration  `yaml:"HeartbeatPeriod"`      //心跳间隔（无数据时维持连接与延迟检测）
+	ReadTimeout             time.Duration  `yaml:"ReadTimeout"`          //读超时时间
+	SemiSyncEnabled         bool           `yaml:"SemiSyncEnabled"`      //是否开启半同步复制
+	MaxReconnectAttempts    int            `yaml:"MaxReconnectAttempts"` //连接断开后最大重连次数
+	DisableRetrySync        bool           `yaml:"DisableRetrySync"`     //是否禁用断点重试同步（出错后从断点位点续传）
+	TimestampStringLocation *time.Location `yaml:"-"`                    //时间戳转字符串的时区（运行时字段，不参与 yaml 序列化）
+	Localhost               string         `yaml:"Localhost"`            //主机标识（注册到源库的 hostname）
+	EventCacheCount         int            `yaml:"EventCacheCount"`      //binlog 事件缓存条数
+	FillZeroLogPos          bool           `yaml:"FillZeroLogPos"`       //binlog 位点为零时是否填充零位点
+	Duration                time.Duration  `yaml:"Duration"`             //切隔文件时间间隔(最小值2s)
+	BatchSize               int            `yaml:"BatchSize"`            //大于maxLine行数则切隔文件（最大值50000）
 }
 
-func NewConfigWithFile(name string) (*Config, error) {
-	data, err := os.ReadFile(name)
-	if err != nil {
-		return nil, errors.Trace(err)
+func (c *Config) Validate(ctx context.Context) bool {
+	if c == nil {
+		hlog.Error(ctx, "canal config is nil")
+		return false
+	}
+	if strings.TrimSpace(c.Host) == "" {
+		hlog.Error(ctx, "canal config host is empty")
+		return false
+	}
+	if strings.TrimSpace(c.User) == "" {
+		hlog.Error(ctx, "canal config user is empty")
+		return false
+	}
+	if c.ServerID == 0 {
+		hlog.Error(ctx, "canal config serverID must be nonzero")
+		return false
+	}
+	if c.InstanceId == 0 {
+		hlog.Error(ctx, "canal config instanceId must be nonzero")
+		return false
+	}
+	// Duration 零值由 LogEvent 兜底（默认 1s），仅显式小于 2s 时拒绝。
+	if c.Duration != 0 && c.Duration < 2*time.Second {
+		hlog.Error(ctx, "canal config duration must be at least 2s, got %v", c.Duration)
+		return false
+	}
+	// BatchSize 零值由 dump 兜底（默认 10000），仅超过 100000 上限时拒绝。
+	if c.BatchSize > 100000 {
+		hlog.Error(ctx, "canal config batchSize must be at most 100000, got %d", c.BatchSize)
+		return false
+	}
+	return true
+}
+
+func (c *Config) Equal(other *Config) bool {
+	if c == other {
+		return true
+	}
+	if c == nil || other == nil {
+		return false
 	}
 
-	return NewConfig(string(data))
-}
-
-func NewConfig(data string) (*Config, error) {
-	var c Config
-
-	_, err := toml.Decode(data, &c)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	return &c, nil
-}
-
-// NewDefaultConfig initiates some default config for Canal
-func NewDefaultConfig() *Config {
-	c := new(Config)
-
-	c.Addr = mysql.DEFAULT_ADDR
-	c.User = mysql.DEFAULT_USER
-	c.Password = mysql.DEFAULT_PASSWORD
-	c.Charset = mysql.DEFAULT_CHARSET
-	c.ServerID = uint32(rand.New(rand.NewSource(utils.Now().Unix())).Intn(1000)) + 1001
-	c.Flavor = mysql.DEFAULT_FLAVOR
-
-	c.Logger = slog.Default()
-
-	dialer := &net.Dialer{}
-	c.Dialer = dialer.DialContext
-
-	return c
+	// 两份独立配置的拨号函数可能捕获不同的状态，按不相等处理；
+	// TLSConfig 按指针比较：不同 TLS 配置对象视为配置变更。
+	return c.Host == other.Host &&
+		c.User == other.User &&
+		c.Password == other.Password &&
+		slices.Equal(c.IncludeSchemas, other.IncludeSchemas) &&
+		slices.Equal(c.ExcludeSchemas, other.ExcludeSchemas) &&
+		slices.Equal(c.IncludeTables, other.IncludeTables) &&
+		slices.Equal(c.ExcludeTables, other.ExcludeTables) &&
+		c.ServerID == other.ServerID &&
+		c.Charset == other.Charset &&
+		c.Flavor == other.Flavor &&
+		c.LogDir == other.LogDir &&
+		c.InstanceId == other.InstanceId &&
+		c.ParseTime == other.ParseTime &&
+		c.TLSConfig == other.TLSConfig &&
+		c.UseDecimal == other.UseDecimal &&
+		c.Dialer == nil && other.Dialer == nil &&
+		c.HeartbeatPeriod == other.HeartbeatPeriod &&
+		c.ReadTimeout == other.ReadTimeout &&
+		c.SemiSyncEnabled == other.SemiSyncEnabled &&
+		c.MaxReconnectAttempts == other.MaxReconnectAttempts &&
+		c.DisableRetrySync == other.DisableRetrySync &&
+		c.TimestampStringLocation == other.TimestampStringLocation &&
+		c.Localhost == other.Localhost &&
+		c.EventCacheCount == other.EventCacheCount &&
+		c.FillZeroLogPos == other.FillZeroLogPos &&
+		c.Duration == other.Duration &&
+		c.BatchSize == other.BatchSize
 }

@@ -32,7 +32,7 @@ Go 语言的基础库集合,核心是 HBuf 二进制序列化协议与 HRPC 远�
 | [hetcd](pkg/hetcd) / [hlock](pkg/hlock) | etcd 客户端 / 分布式锁(local、etcd、redis) |
 | [hsql](pkg/hsql) | SQL 构建器与 DB 封装 |
 | [hmq](pkg/hmq) | 消息队列(NATS) |
-| [hcdc](pkg/hcdc) | CDC:canal → doris / 文件 |
+| [hcdc](pkg/hcdc) | CDC:MySQL/MariaDB → Doris 同步引擎，详见 [readme](pkg/hcdc/readme.md) |
 | [hdedup](pkg/hdedup) | 去重引擎(shard + WAL) |
 | [hsketch](pkg/hsketch) | 概率数据结构:布隆过滤器、Count-Min Sketch |
 | [htime](pkg/htime) | 毫秒级时间(原子读写,无锁) |

@@ -2,8 +2,10 @@ package canal
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	stderrors "errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"regexp"
 	"strconv"
@@ -15,41 +17,13 @@ import (
 	"github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
-	"github.com/go-mysql-org/go-mysql/schema"
-	"github.com/go-mysql-org/go-mysql/utils"
+	gosqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/ddl"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
 )
-
-// Canal can sync your MySQL data into everywhere, like Elasticsearch, Redis, etc...
-// MySQL must open row format for binlog
-type Canal struct {
-	m sync.Mutex
-
-	cfg *Config
-
-	parser *parser.Parser
-	master *masterInfo
-	syncer *replication.BinlogSyncer
-
-	eventHandler EventHandler
-
-	connLock sync.Mutex
-	conn     *client.Conn
-
-	tableLock          sync.RWMutex
-	tables             map[string]*schema.Table
-	errorTablesGetTime map[string]time.Time
-
-	tableMatchCache   map[string]bool
-	includeTableRegex []*regexp.Regexp
-	excludeTableRegex []*regexp.Regexp
-
-	delay atomic.Uint32
-
-	ctx    context.Context
-	cancel context.CancelFunc
-}
 
 // canal will retry fetching unknown table's meta after UnknownTableRetryPeriod
 var (
@@ -57,330 +31,579 @@ var (
 	ErrExcludedTable        = errors.New("excluded table meta")
 )
 
-func NewCanal(cfg *Config) (*Canal, error) {
-	c := new(Canal)
-	if cfg.Logger == nil {
-		cfg.Logger = slog.Default()
+// 命名类型：canal/doris 运行期使用的强类型别名，与生成结构分离。
+type InstanceId int64
+
+func (i InstanceId) String() string {
+	return strconv.FormatInt(int64(i), 10)
+}
+
+type SchemaName string
+type TableName string
+type ColumnName string
+
+var systemSchemas = map[string]struct{}{
+	"information_schema": {},
+	"performance_schema": {},
+	"mysql":              {},
+	"sys":                {},
+}
+
+func NewCanal(ctx context.Context) *Canal {
+	return &Canal{
+		ctx:               ctx,
+		parser:            parser.New(),
+		filterSchemaCache: make(map[string]bool),
+		filterTableCache:  make(map[string]bool),
+		missTable:         make(map[string]missEntry),
 	}
+}
+
+type Canal struct {
+	ctx          context.Context
+	cfg          atomic.Pointer[Config]
+	db           *sql.DB
+	parser       *parser.Parser
+	master       masterInfo
+	database     ddl.Database
+	syncer       *replication.BinlogSyncer
+	delay        atomic.Uint32
+	eventHandler *LogEvent
+	monitor      *Monitor // 监控器：透传给 eventHandler 做采集埋点。
+
+	excludeSchemas    []*regexp.Regexp
+	includeSchemas    []*regexp.Regexp
+	excludeTables     []*regexp.Regexp
+	includeTables     []*regexp.Regexp
+	filterSchemaCache map[string]bool
+	filterTableCache  map[string]bool
+	lock              sync.Mutex
+	connLock          sync.Mutex
+	filterSchemaLock  sync.RWMutex
+	filterTableLock   sync.RWMutex
+	dbLock            sync.RWMutex
+
+	// missTable 记录行事件表结构重载未命中的时间与重试 TTL（key 为 schema.table），
+	// TTL 内不再重查源库，避免 DROP 后历史 binlog 事件反复查询与刷日志；
+	// 过期条目惰性删除，map 大小始终约束在活跃 miss 集内。
+	missLock  sync.Mutex
+	missTable map[string]missEntry
+}
+
+func (c *Canal) Delay() uint32 {
+	return c.delay.Load()
+}
+
+// SetMonitor 挂载监控器（透传给日志采集端），nil 关闭统计。
+func (c *Canal) SetMonitor(m *Monitor) {
+	c.monitor = m
+	if c.eventHandler != nil {
+		c.eventHandler.SetMonitor(m)
+	}
+}
+
+func (c *Canal) SetConfig(ctx context.Context, cfg *Config) error {
 	if cfg.Dialer == nil {
 		dialer := &net.Dialer{}
 		cfg.Dialer = dialer.DialContext
 	}
-	c.cfg = cfg
 
-	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.filterSchemaLock.Lock()
+	defer c.filterSchemaLock.Unlock()
 
-	c.eventHandler = &DummyEventHandler{}
-	c.parser = parser.New()
-	c.tables = make(map[string]*schema.Table)
-	if c.cfg.DiscardNoMetaRowEvent {
-		c.errorTablesGetTime = make(map[string]time.Time)
-	}
-	c.master = &masterInfo{logger: c.cfg.Logger}
+	c.filterTableLock.Lock()
+	defer c.filterTableLock.Unlock()
 
-	var err error
-
-	if err = c.prepareSyncer(); err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	if err := c.checkBinlogRowFormat(); err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	if err := c.initTableFilter(); err != nil {
-		return nil, errors.Trace(err)
-	}
-
-	return c, nil
-}
-
-func (c *Canal) initTableFilter() error {
-	if n := len(c.cfg.IncludeTableRegex); n > 0 {
-		c.includeTableRegex = make([]*regexp.Regexp, n)
-		for i, val := range c.cfg.IncludeTableRegex {
-			reg, err := regexp.Compile(val)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			c.includeTableRegex[i] = reg
+	for _, item := range cfg.ExcludeSchemas {
+		compile, err := regexp.Compile(item)
+		if err != nil {
+			return err
 		}
+		c.excludeSchemas = append(c.excludeSchemas, compile)
 	}
 
-	if n := len(c.cfg.ExcludeTableRegex); n > 0 {
-		c.excludeTableRegex = make([]*regexp.Regexp, n)
-		for i, val := range c.cfg.ExcludeTableRegex {
-			reg, err := regexp.Compile(val)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			c.excludeTableRegex[i] = reg
+	for _, item := range cfg.IncludeSchemas {
+		compile, err := regexp.Compile(item)
+		if err != nil {
+			return err
 		}
+		c.includeSchemas = append(c.includeSchemas, compile)
 	}
 
-	if c.includeTableRegex != nil || c.excludeTableRegex != nil {
-		c.tableMatchCache = make(map[string]bool)
+	for _, item := range cfg.ExcludeTables {
+		compile, err := regexp.Compile(item)
+		if err != nil {
+			return err
+		}
+		c.excludeTables = append(c.excludeTables, compile)
 	}
+
+	for _, item := range cfg.IncludeTables {
+		compile, err := regexp.Compile(item)
+		if err != nil {
+			return err
+		}
+		c.includeTables = append(c.includeTables, compile)
+	}
+
+	c.eventHandler = NewLogEvent(cfg.LogDir, cfg.Duration, uint32(cfg.BatchSize), cfg.InstanceId)
+	c.eventHandler.SetMonitor(c.monitor)
+	c.cfg.Store(cfg)
+
+	err := c.checkBinlogRowFormat(ctx)
+	if err != nil {
+		return err
+	}
+	c.eventHandler.Run()
+
+	go func() {
+		err = func() error {
+			ctx1 := hlog.NewContext()
+			err = c.Dump(ctx1)
+			if err != nil {
+				return err
+			}
+			c.syncer, err = c.prepareSyncer(cfg)
+			if err != nil {
+				return err
+			}
+
+			return c.run(ctx1)
+		}()
+		if err != nil {
+			return
+		}
+	}()
+
 	return nil
 }
 
-func (c *Canal) GetDelay() uint32 {
-	return c.delay.Load()
+// dialSeq 生成唯一注册名（go-sql-driver 的 RegisterDialContext/RegisterTLSConfig
+// 均为全局注册，唯一名避免并发实例相互覆盖）。
+var dialSeq atomic.Int64
+
+// openDB 用源库配置建 database/sql 连接池（DSN 直连 tcp；自定义 Dialer 注册为唯一
+// 拨号名，TLS 注册为唯一 tls 名，避免并发实例相互覆盖）。单连接池（MaxOpenConns=1）：
+// dump 的一致性快照事务要求全程同一连接，Execute 本身有 connLock 全局串行，无并发损失。
+func (c *Canal) openDB(cfg *Config) (*sql.DB, error) {
+	dsn := fmt.Sprintf("%s:%s@tcp(%s)/", cfg.User, cfg.Password, cfg.Host)
+	params := ""
+	if cfg.TLSConfig != nil {
+		tlsName := fmt.Sprintf("hbuf-canal-tls-%d", dialSeq.Add(1))
+		if err := gosqldriver.RegisterTLSConfig(tlsName, cfg.TLSConfig); err != nil {
+			return nil, herror.Wrap(err)
+		}
+		params = "?tls=" + tlsName
+	}
+	if cfg.Dialer != nil {
+		name := fmt.Sprintf("hbuf-canal-%d", dialSeq.Add(1))
+		gosqldriver.RegisterDialContext(name, func(ctx context.Context, addr string) (net.Conn, error) {
+			return cfg.Dialer(ctx, "tcp", addr)
+		})
+		dsn = fmt.Sprintf("%s:%s@%s(%s)/%s", cfg.User, cfg.Password, name, cfg.Host, params)
+	} else {
+		dsn += params
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
 }
 
-// Run will sync from the current binlog position.
-// It will run forever until meeting an error or Canal closed.
-func (c *Canal) Run() error {
-	return c.run()
+// Execute 在源库执行查询并返回完整结果集。连接由 database/sql 池管理，
+// ErrBadConn 时重建连接重试（与原 go-mysql client 语义一致）。
+func (c *Canal) Execute(ctx context.Context, cmd string, args ...any) (*Result, error) {
+	c.connLock.Lock()
+	defer c.connLock.Unlock()
+	cfg := c.cfg.Load()
+	if cfg == nil {
+		return nil, errors.New("config is nil")
+	}
+
+	var rr *Result
+	var err error
+	for range 3 {
+		if c.db == nil {
+			if c.db, err = c.openDB(cfg); err != nil {
+				return nil, errors.Trace(err)
+			}
+		}
+		rr, err = c.query(ctx, cmd, args...)
+		if err != nil {
+			if stderrors.Is(err, driver.ErrBadConn) {
+				_ = c.db.Close()
+				c.db = nil
+				continue
+			}
+			return nil, err
+		}
+		return rr, nil
+	}
+	return nil, err
 }
 
-// RunFrom will sync from the given binlog position directly.
-func (c *Canal) RunFrom(pos mysql.Position) error {
-	c.master.Update(pos)
+// query 执行查询并把全部行读入 Result（值字符串化），供 GetString/Values 访问。
+// 需先读完并关闭结果集，同连接上再发新查询才能避免 busy buffer 死锁。
+func (c *Canal) query(ctx context.Context, cmd string, args ...any) (*Result, error) {
+	rows, err := c.db.QueryContext(ctx, cmd, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := &Result{}
+	if result.Columns, err = rows.Columns(); err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		// 用 []any 而非 []driver.Value 接收：driver.Value 是定义类型（非 any 别名），
+		// *driver.Value 无法接收 NULL（database/sql 只对 *any 支持 NULL 赋 nil）。
+		values := make([]any, len(result.Columns))
+		scanArgs := make([]any, len(result.Columns))
+		for i := range values {
+			scanArgs[i] = &values[i]
+		}
+		if err := rows.Scan(scanArgs...); err != nil {
+			return nil, err
+		}
+		strs := make([]string, 0, len(values))
+		for _, v := range values {
+			strs = append(strs, valueString(v))
+		}
+		result.Values = append(result.Values, strs)
+	}
+	return result, rows.Err()
+}
 
-	return c.Run()
+// Result 一次查询的完整结果集（值已字符串化），替代 go-mysql client 的 mysql.Result。
+type Result struct {
+	Columns []string
+	Values  [][]string
+}
+
+// GetString 返回第 i 行第 j 列的值，越界报错。
+func (r *Result) GetString(i, j int) (string, error) {
+	if r == nil || i >= len(r.Values) || j >= len(r.Values[i]) {
+		return "", errors.New("result index out of range")
+	}
+	return r.Values[i][j], nil
+}
+
+// valueString 把查询结果值转为字符串，NULL 为空串（与原 mysql.FieldValue.AsString 一致）。
+func valueString(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch t := v.(type) {
+	case []byte:
+		return string(t)
+	case string:
+		return t
+	default:
+		return fmt.Sprint(t)
+	}
+}
+
+func (c *Canal) SetGTID(gtId mysql.GTIDSet) {
+	c.master.UpdateGTIDSet(gtId)
+}
+
+func (c *Canal) GetMasterGTIDSet(ctx context.Context) (mysql.GTIDSet, error) {
+	cfg := c.cfg.Load()
+	if cfg == nil {
+		return nil, errors.New("config is nil")
+	}
+	query := ""
+	switch cfg.Flavor {
+	case mysql.MariaDBFlavor:
+		query = "SELECT @@GLOBAL.gtid_current_pos"
+	default:
+		query = "SELECT @@GLOBAL.GTID_EXECUTED"
+	}
+	rr, err := c.Execute(ctx, query)
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+	gx, err := rr.GetString(0, 0)
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+	gTid, err := mysql.ParseGTIDSet(cfg.Flavor, gx)
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+
+	return gTid, nil
+}
+
+func (c *Canal) SetDatabase(database *ddl.Database) {
+	c.dbLock.Lock()
+	defer c.dbLock.Unlock()
+	c.database = *database
+}
+func (c *Canal) GetDatabase(ctx context.Context) (*ddl.Database, error) {
+	c.dbLock.RLock()
+	db := c.database
+	c.dbLock.RUnlock()
+	if len(db.Schema) > 0 {
+		return &db, nil
+	}
+	list, err := c.GetSchemaList(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	index := make(map[string]*ddl.Schema)
+	for _, schema := range list {
+		index[schema.Name] = schema
+	}
+
+	db = ddl.Database{
+		Map:    index,
+		Schema: list,
+	}
+
+	c.dbLock.Lock()
+	c.database = db
+	c.dbLock.Unlock()
+	return &db, nil
+}
+
+func (c *Canal) GetSchemaList(ctx context.Context) ([]*ddl.Schema, error) {
+	query := "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA"
+	rr, err := c.Execute(ctx, query)
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+	schemas := make([]*ddl.Schema, 0)
+	for _, value := range rr.Values {
+		if len(value) == 0 || c.isSystemSchema(value[0]) {
+			continue
+		}
+		list, err := c.GetTableList(ctx, value[0])
+		if err != nil {
+			return nil, err
+		}
+		schemas = append(schemas, &ddl.Schema{
+			Name:  value[0],
+			Table: list,
+			Map:   make(map[string]*ddl.Table, len(list)),
+		})
+		for _, table := range list {
+			schemas[len(schemas)-1].Map[table.Name] = table
+		}
+	}
+	return schemas, nil
+}
+
+func (c *Canal) GetTableList(ctx context.Context, schema string) ([]*ddl.Table, error) {
+	// 只取基表：视图的 SHOW CREATE TABLE 返回 CREATE VIEW 语句，ParseTable 会返回 nil。
+	query := "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'"
+	rr, err := c.Execute(ctx, query, string(schema))
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+	tables := make([]*ddl.Table, 0)
+	for _, value := range rr.Values {
+		if len(value) == 0 {
+			continue
+		}
+
+		table, err := c.GetTable(ctx, schema, value[0])
+		if err != nil {
+			return nil, err
+		}
+		if table == nil {
+			continue
+		}
+		tables = append(tables, table)
+	}
+	return tables, nil
+}
+
+func (c *Canal) GetTable(ctx context.Context, schema string, name string) (*ddl.Table, error) {
+	query := "SHOW CREATE TABLE `" + string(schema) + "`.`" + string(name) + "`"
+	rr, err := c.Execute(ctx, query)
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+	// SHOW CREATE TABLE 返回两列：表名 + 建表语句。
+	if len(rr.Values) == 0 || len(rr.Values[0]) < 2 {
+		return nil, errors.New("table not found")
+	}
+
+	stmts, _, err := c.parser.Parse(rr.Values[0][1], "", "")
+	if err != nil {
+		return nil, herror.Wrap(err)
+	}
+	return ParseTable(name, stmts), nil
+}
+
+// isSystemSchema 判断是否为系统库。
+func (c *Canal) isSystemSchema(name string) bool {
+	_, ok := systemSchemas[strings.ToLower(name)]
+	return ok
+}
+
+// FilterSchema 过滤库：系统库与 exclude 优先排除；include 为空表示不限制，否则仅放行命中的库。
+func (c *Canal) FilterSchema(name string) bool {
+	c.filterSchemaLock.RLock()
+	if val, ok := c.filterSchemaCache[name]; ok {
+		c.filterSchemaLock.RUnlock()
+		return val
+	}
+	c.filterSchemaLock.RUnlock()
+
+	c.filterSchemaLock.Lock()
+	defer c.filterSchemaLock.Unlock()
+
+	if val, ok := c.filterSchemaCache[name]; ok {
+		return val
+	}
+
+	if c.isSystemSchema(name) {
+		c.filterSchemaCache[name] = false
+		return false
+	}
+
+	for _, exclude := range c.excludeSchemas {
+		if exclude.MatchString(name) {
+			c.filterSchemaCache[name] = false
+			return false
+		}
+	}
+
+	if len(c.includeSchemas) == 0 {
+		c.filterSchemaCache[name] = true
+		return true
+	}
+	for _, include := range c.includeSchemas {
+		if include.MatchString(string(name)) {
+			c.filterSchemaCache[name] = true
+			return true
+		}
+	}
+
+	c.filterSchemaCache[name] = false
+	return false
+}
+
+// FilterTable 过滤表：系统表与 exclude 优先排除；include 为空表示不限制，否则仅放行命中的表。
+func (c *Canal) FilterTable(table string) bool {
+	c.filterTableLock.RLock()
+	if val, ok := c.filterTableCache[table]; ok {
+		c.filterTableLock.RUnlock()
+		return val
+	}
+	c.filterTableLock.RUnlock()
+
+	c.filterTableLock.Lock()
+	defer c.filterTableLock.Unlock()
+
+	if val, ok := c.filterTableCache[table]; ok {
+		return val
+	}
+
+	for _, exclude := range c.excludeTables {
+		if exclude.MatchString(string(table)) {
+			c.filterTableCache[table] = false
+			return false
+		}
+	}
+
+	if len(c.includeTables) == 0 {
+		c.filterTableCache[table] = true
+		return true
+	}
+	for _, include := range c.includeTables {
+		c.filterTableCache[table] = true
+		if include.MatchString(string(table)) {
+			return true
+		}
+	}
+	c.filterTableCache[table] = false
+	return false
+}
+
+// SyncedPosition 同步位置。
+func (c *Canal) SyncedPosition() mysql.Position {
+	return c.master.Position()
+}
+
+// SyncedTimestamp 同步时间戳。
+func (c *Canal) SyncedTimestamp() uint32 {
+	return c.master.Timestamp()
+}
+
+// SyncedGTIDSet 同步 GTID 集合。永不返回 nil 接口：位点尚未设置时返回空集合
+// （IsEmpty 为 true，Contain/Equal 安全），外部无需判空即可调用。
+func (c *Canal) SyncedGTIDSet() mysql.GTIDSet {
+	return c.master.GTIDSet()
 }
 
 func (c *Canal) StartFromGTID(set mysql.GTIDSet) error {
 	c.master.UpdateGTIDSet(set)
 
-	return c.Run()
+	return c.run(c.ctx)
 }
 
-func (c *Canal) run() error {
-	defer func() {
-		c.cancel()
-	}()
-
-	c.master.UpdateTimestamp(uint32(utils.Now().Unix()))
-
-	if err := c.runSyncBinlog(); err != nil {
-		if errors.Cause(err) != context.Canceled {
-			c.cfg.Logger.Error("canal start sync binlog err", slog.Any("error", err))
-			return errors.Trace(err)
-		}
-	}
-
-	return nil
+func (c *Canal) Run() error {
+	return c.run(c.ctx)
 }
 
-func (c *Canal) Close() {
-	c.cfg.Logger.Info("closing canal")
-	c.m.Lock()
-	defer c.m.Unlock()
+func (c *Canal) cancel() {
+
+}
+
+func (c *Canal) Close(ctx context.Context) {
+	hlog.Info(ctx, "closing canal")
+	c.lock.Lock()
+	defer c.lock.Unlock()
 
 	c.cancel()
 	c.syncer.Close()
 	c.connLock.Lock()
-	if c.conn != nil {
-		c.conn.Close()
-		c.conn = nil
+	if c.db != nil {
+		_ = c.db.Close()
+		c.db = nil
 	}
 	c.connLock.Unlock()
 
 	_ = c.eventHandler.OnPosSynced(nil, c.master.Position(), c.master.GTIDSet(), true)
 }
 
-func (c *Canal) Ctx() context.Context {
-	return c.ctx
-}
-
-func (c *Canal) checkTableMatch(key string) bool {
-	// no filter, return true
-	if c.tableMatchCache == nil {
-		return true
-	}
-
-	c.tableLock.RLock()
-	rst, ok := c.tableMatchCache[key]
-	c.tableLock.RUnlock()
-	if ok {
-		// cache hit
-		return rst
-	}
-	matchFlag := false
-	// check include
-	if c.includeTableRegex != nil {
-		for _, reg := range c.includeTableRegex {
-			if reg.MatchString(key) {
-				matchFlag = true
-				break
-			}
-		}
-	} else {
-		matchFlag = true
-	}
-
-	// check exclude
-	if matchFlag && c.excludeTableRegex != nil {
-		for _, reg := range c.excludeTableRegex {
-			if reg.MatchString(key) {
-				matchFlag = false
-				break
-			}
-		}
-	}
-	c.tableLock.Lock()
-	c.tableMatchCache[key] = matchFlag
-	c.tableLock.Unlock()
-	return matchFlag
-}
-
-func (c *Canal) GetTable(db string, table string) (*schema.Table, error) {
-	key := fmt.Sprintf("%s.%s", db, table)
-	// if table is excluded, return error and skip parsing event or dump
-	if !c.checkTableMatch(key) {
-		return nil, ErrExcludedTable
-	}
-	c.tableLock.RLock()
-	t, ok := c.tables[key]
-	c.tableLock.RUnlock()
-
-	if ok {
-		return t, nil
-	}
-
-	if c.cfg.DiscardNoMetaRowEvent {
-		c.tableLock.RLock()
-		lastTime, ok := c.errorTablesGetTime[key]
-		c.tableLock.RUnlock()
-		if ok && time.Since(lastTime) < UnknownTableRetryPeriod {
-			return nil, schema.ErrMissingTableMeta
-		}
-	}
-
-	t, err := schema.NewTable(c, db, table)
-	if err != nil {
-		// check table not exists
-		if ok, err1 := schema.IsTableExist(c, db, table); err1 == nil && !ok {
-			return nil, schema.ErrTableNotExist
-		}
-		// work around : RDS HAHeartBeat
-		// ref : https://github.com/alibaba/canal/blob/master/parse/src/main/java/com/alibaba/otter/canal/parse/inbound/mysql/dbsync/LogEventConvert.java#L385
-		// issue : https://github.com/alibaba/canal/issues/222
-		// This is a common error in RDS that canal can't get HAHealthCheckSchema's meta, so we mock a table meta.
-		// If canal just skip and log error, as RDS HA heartbeat interval is very short, so too many HAHeartBeat errors will be logged.
-		if key == schema.HAHealthCheckSchema {
-			// mock ha_health_check meta
-			ta := &schema.Table{
-				Schema:  db,
-				Name:    table,
-				Columns: make([]schema.TableColumn, 0, 2),
-				Indexes: make([]*schema.Index, 0),
-			}
-			ta.AddColumn("id", "bigint(20)", "", "")
-			ta.AddColumn("type", "char(1)", "", "")
-			c.tableLock.Lock()
-			c.tables[key] = ta
-			c.tableLock.Unlock()
-			return ta, nil
-		}
-		// if DiscardNoMetaRowEvent is true, we just log this error
-		if c.cfg.DiscardNoMetaRowEvent {
-			c.tableLock.Lock()
-			c.errorTablesGetTime[key] = utils.Now()
-			c.tableLock.Unlock()
-			// log error and return ErrMissingTableMeta
-			c.cfg.Logger.Error("canal get table meta err", slog.Any("error", errors.Trace(err)))
-			return nil, schema.ErrMissingTableMeta
-		}
-		return nil, err
-	}
-
-	c.tableLock.Lock()
-	c.tables[key] = t
-	if c.cfg.DiscardNoMetaRowEvent {
-		// if get table info success, delete this key from errorTablesGetTime
-		delete(c.errorTablesGetTime, key)
-	}
-	c.tableLock.Unlock()
-
-	return t, nil
-}
-
-// ClearTableCache clear table cache
-func (c *Canal) ClearTableCache(db []byte, table []byte) {
-	key := fmt.Sprintf("%s.%s", db, table)
-	c.tableLock.Lock()
-	delete(c.tables, key)
-	if c.cfg.DiscardNoMetaRowEvent {
-		delete(c.errorTablesGetTime, key)
-	}
-	c.tableLock.Unlock()
-}
-
-// SetTableCache sets table cache value for the given table
-func (c *Canal) SetTableCache(db []byte, table []byte, schema *schema.Table) {
-	key := fmt.Sprintf("%s.%s", db, table)
-	c.tableLock.Lock()
-	c.tables[key] = schema
-	if c.cfg.DiscardNoMetaRowEvent {
-		// if get table info success, delete this key from errorTablesGetTime
-		delete(c.errorTablesGetTime, key)
-	}
-	c.tableLock.Unlock()
-}
-
-// CheckBinlogRowImage checks MySQL binlog row image, must be in FULL, MINIMAL, NOBLOB
-func (c *Canal) CheckBinlogRowImage(image string) error {
-	// need to check MySQL binlog row image? full, minimal or noblob?
-	// now only log
-	if c.cfg.Flavor == mysql.MySQLFlavor {
-		res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'binlog_row_image'`)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		// MySQL has binlog row image from 5.6, so older will return empty
-		rowImage, _ := res.GetString(0, 1)
-		if rowImage != "" && !strings.EqualFold(rowImage, image) {
-			return errors.Errorf("MySQL uses %s binlog row image, but we want %s", rowImage, image)
-		}
-	}
-
-	return nil
-}
-
-func (c *Canal) checkBinlogRowFormat() error {
-	res, err := c.Execute(`SHOW GLOBAL VARIABLES LIKE 'binlog_format';`)
-	if err != nil {
-		return errors.Trace(err)
-	} else if f, _ := res.GetString(0, 1); f != "ROW" {
-		return errors.Errorf("binlog must ROW format, but %s now", f)
-	}
-
-	return nil
-}
-
-func (c *Canal) prepareSyncer() error {
+func (c *Canal) prepareSyncer(config *Config) (*replication.BinlogSyncer, error) {
 	cfg := replication.BinlogSyncerConfig{
-		ServerID:                c.cfg.ServerID,
-		Flavor:                  c.cfg.Flavor,
-		User:                    c.cfg.User,
-		Password:                c.cfg.Password,
-		Charset:                 c.cfg.Charset,
-		HeartbeatPeriod:         c.cfg.HeartbeatPeriod,
-		ReadTimeout:             c.cfg.ReadTimeout,
-		UseDecimal:              c.cfg.UseDecimal,
-		ParseTime:               c.cfg.ParseTime,
-		SemiSyncEnabled:         c.cfg.SemiSyncEnabled,
-		MaxReconnectAttempts:    c.cfg.MaxReconnectAttempts,
-		DisableRetrySync:        c.cfg.DisableRetrySync,
-		TimestampStringLocation: c.cfg.TimestampStringLocation,
-		TLSConfig:               c.cfg.TLSConfig,
-		Logger:                  c.cfg.Logger,
-		Dialer:                  c.cfg.Dialer,
-		Localhost:               c.cfg.Localhost,
-		EventCacheCount:         c.cfg.EventCacheCount,
-		FillZeroLogPos:          c.cfg.FillZeroLogPos,
-
+		ServerID:                config.ServerID,
+		Flavor:                  config.Flavor,
+		User:                    config.User,
+		Password:                config.Password,
+		Charset:                 config.Charset,
+		HeartbeatPeriod:         config.HeartbeatPeriod,
+		ReadTimeout:             config.ReadTimeout,
+		UseDecimal:              config.UseDecimal,
+		ParseTime:               config.ParseTime,
+		SemiSyncEnabled:         config.SemiSyncEnabled,
+		MaxReconnectAttempts:    config.MaxReconnectAttempts,
+		DisableRetrySync:        config.DisableRetrySync,
+		TimestampStringLocation: config.TimestampStringLocation,
+		TLSConfig:               config.TLSConfig,
+		Dialer:                  client.Dialer(config.Dialer),
+		Localhost:               config.Localhost,
+		EventCacheCount:         config.EventCacheCount,
+		FillZeroLogPos:          config.FillZeroLogPos,
+		//Logger:                  config.Logger,
 		RowsEventDecodeFunc: func(event *replication.RowsEvent, data []byte) error {
 			pos, err := event.DecodeHeader(data)
 			if err != nil {
 				return err
 			}
 
-			key := fmt.Sprintf("%s.%s", string(event.Table.Schema), string(event.Table.Table))
-			if !c.checkTableMatch(key) {
+			if !c.FilterSchema(string(event.Table.Schema)) {
+				return nil
+			}
+			if !c.FilterTable(string(event.Table.Table)) {
 				return nil
 			}
 
@@ -388,78 +611,53 @@ func (c *Canal) prepareSyncer() error {
 		},
 	}
 
-	if strings.Contains(c.cfg.Addr, "/") {
-		cfg.Host = c.cfg.Addr
+	if strings.Contains(config.Host, "/") {
+		cfg.Host = config.Host
 	} else {
-		host, port, err := net.SplitHostPort(c.cfg.Addr)
+		host, port, err := net.SplitHostPort(config.Host)
 		if err != nil {
-			return errors.Errorf("invalid MySQL address format %s, must host:port", c.cfg.Addr)
+			return nil, herror.NewError(fmt.Sprintf("invalid MySQL address format %s, must host:port", config.Host))
 		}
 		portNumber, err := strconv.ParseUint(port, 10, 16)
 		if err != nil {
-			return errors.Trace(err)
+			return nil, herror.Wrap(err)
 		}
 
 		cfg.Host = host
 		cfg.Port = uint16(portNumber)
 	}
 
-	c.syncer = replication.NewBinlogSyncer(cfg)
+	return replication.NewBinlogSyncer(cfg), nil
+}
+
+// CheckBinlogRowImage checks MySQL binlog row image, must be in FULL, MINIMAL, NOBLOB
+func (c *Canal) CheckBinlogRowImage(ctx context.Context, image string) error {
+	cfg := c.cfg.Load()
+	if cfg == nil {
+		return herror.NewError("config is nil")
+	}
+	if cfg.Flavor == mysql.MySQLFlavor {
+		res, err := c.Execute(ctx, `SHOW GLOBAL VARIABLES LIKE 'binlog_row_image'`)
+		if err != nil {
+			return herror.Wrap(err)
+		}
+		// MySQL has binlog row image from 5.6, so older will return empty
+		rowImage, _ := res.GetString(0, 1)
+		if rowImage != "" && !strings.EqualFold(rowImage, image) {
+			return herror.NewError(fmt.Sprintf("MySQL uses %s binlog row image, but we want %s", rowImage, image))
+		}
+	}
 
 	return nil
 }
 
-func (c *Canal) connect(options ...client.Option) (*client.Conn, error) {
-	ctx, cancel := context.WithTimeout(c.ctx, time.Second*10)
-	defer cancel()
-
-	return client.ConnectWithDialer(ctx, "", c.cfg.Addr,
-		c.cfg.User, c.cfg.Password, "", c.cfg.Dialer, options...)
-}
-
-// Execute a SQL
-func (c *Canal) Execute(cmd string, args ...any) (rr *mysql.Result, err error) {
-	c.connLock.Lock()
-	defer c.connLock.Unlock()
-	argF := make([]client.Option, 0)
-	if c.cfg.TLSConfig != nil {
-		argF = append(argF, func(conn *client.Conn) error {
-			conn.SetTLSConfig(c.cfg.TLSConfig)
-			return nil
-		})
+func (c *Canal) checkBinlogRowFormat(ctx context.Context) error {
+	res, err := c.Execute(ctx, `SHOW GLOBAL VARIABLES LIKE 'binlog_format';`)
+	if err != nil {
+		return herror.Wrap(err)
+	} else if f, _ := res.GetString(0, 1); f != "ROW" {
+		return herror.NewError(fmt.Sprintf("binlog must ROW format, but %s now", f))
 	}
 
-	retryNum := 3
-	for range retryNum {
-		if c.conn == nil {
-			c.conn, err = c.connect(argF...)
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-		}
-
-		rr, err = c.conn.Execute(cmd, args...)
-		if err != nil {
-			if mysql.ErrorEqual(err, mysql.ErrBadConn) {
-				c.conn.Close()
-				c.conn = nil
-				continue
-			}
-			return nil, err
-		}
-		break
-	}
-	return rr, err
-}
-
-func (c *Canal) SyncedPosition() mysql.Position {
-	return c.master.Position()
-}
-
-func (c *Canal) SyncedTimestamp() uint32 {
-	return c.master.Timestamp()
-}
-
-func (c *Canal) SyncedGTIDSet() mysql.GTIDSet {
-	return c.master.GTIDSet()
+	return nil
 }
