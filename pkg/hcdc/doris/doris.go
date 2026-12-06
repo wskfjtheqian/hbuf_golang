@@ -107,7 +107,10 @@ func (d *Doris) SetConfig(ctx context.Context, cfg *Config) error {
 		d.scanInterval = cfg.ScanInterval
 	}
 
-	db, err := sql.Open("mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s", cfg.Username, cfg.Password, cfg.Host, cfg.Schema))
+	// interpolateParams 由 go-sql-driver 在客户端插值参数（不发 COM_STMT_PREPARE）：
+	// Doris 关闭 server-side prepared statement（enable_server_side_prepared_statement
+	// 默认 false）时，带参查询会报 1105 Failed to prepare statement，客户端插值直接绕过。
+	db, err := sql.Open("mysql", fmt.Sprintf("%s:%s@tcp(%s)/%s?interpolateParams=true", cfg.Username, cfg.Password, cfg.Host, cfg.Schema))
 	if err != nil {
 		return herror.Wrap(err)
 	}
