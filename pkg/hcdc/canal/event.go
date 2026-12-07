@@ -131,10 +131,10 @@ func (h *LogEvent) OnRow(event *RowsEvent) error {
 		}
 		var rows, bytes int64
 		for _, values := range event.Rows {
-			strs := rowToStrings(event.Table, values)
-			insert.Rows = append(insert.Rows, ddl.Rows{Rows: strs})
+			text := rowToStrings(event.Table, values)
+			insert.Rows = append(insert.Rows, ddl.Rows{Rows: text})
 			rows++
-			bytes += stringsBytes(strs)
+			bytes += stringsBytes(text)
 		}
 		h.capture(rows, bytes)
 		row.Action = ddl.ActionInsert

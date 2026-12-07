@@ -178,9 +178,16 @@ func bitmapToString(tableName string, name string, val []byte, bitmap32 bool) st
 
 // rowToStrings 把行值转换为字符串列表
 func rowToStrings(table *ddl.Table, values []any) []string {
-	row := make([]string, 0, len(values))
-	for i, v := range values {
-		row = append(row, valueToString(&table.Columns[i], table.Name, v))
+	row := make([]string, len(table.Columns))
+
+	length := min(len(values), len(table.Columns))
+	index := 0
+	for ; index < length; index++ {
+		row[index] = valueToString(&table.Columns[index], table.Name, values[index])
+	}
+
+	for ; index < len(table.Columns); index++ {
+		row[index] = valueToString(&table.Columns[index], table.Name, nil)
 	}
 	return row
 }

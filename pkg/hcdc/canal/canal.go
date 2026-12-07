@@ -55,7 +55,6 @@ func NewCanal(ctx context.Context) *Canal {
 		parser:            parser.New(),
 		filterSchemaCache: make(map[string]bool),
 		filterTableCache:  make(map[string]bool),
-		missTable:         make(map[string]missEntry),
 	}
 }
 
@@ -82,12 +81,6 @@ type Canal struct {
 	filterSchemaLock  sync.RWMutex
 	filterTableLock   sync.RWMutex
 	dbLock            sync.RWMutex
-
-	// missTable 记录行事件表结构重载未命中的时间与重试 TTL（key 为 schema.table），
-	// TTL 内不再重查源库，避免 DROP 后历史 binlog 事件反复查询与刷日志；
-	// 过期条目惰性删除，map 大小始终约束在活跃 miss 集内。
-	missLock  sync.Mutex
-	missTable map[string]missEntry
 }
 
 func (c *Canal) Delay() uint32 {
@@ -154,6 +147,7 @@ func (c *Canal) SetConfig(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	c.checkBinlogRowMetadata(ctx)
 	c.eventHandler.Run()
 
 	go func() {
@@ -660,4 +654,28 @@ func (c *Canal) checkBinlogRowFormat(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// checkBinlogRowMetadata 检查 binlog_row_metadata 配置并给出提示（仅日志，不阻断）：
+// FULL（MariaDB 10.5+）或 MySQL（默认携带列名）时行事件 TableMap 含列名，引擎可
+// 按列名校验结构一致性、识别静默改表；NO_LOG（MariaDB 默认）时无列名，仅能按
+// 列数/类型序列兜底。变量不存在（MySQL）静默跳过。
+func (c *Canal) checkBinlogRowMetadata(ctx context.Context) {
+	res, err := c.Execute(ctx, `SHOW GLOBAL VARIABLES LIKE 'binlog_row_metadata';`)
+	if err != nil {
+		hlog.Warn(ctx, "query binlog_row_metadata failed: %v", err)
+		return
+	}
+	if len(res.Values) == 0 {
+		return
+	}
+	v, _ := res.GetString(0, 1)
+	switch strings.ToUpper(v) {
+	case "NO_LOG", "MINIMAL":
+		hlog.Warn(ctx, "binlog_row_metadata=%s: rows event carries no column names, "+
+			"silent schema change can only be detected by column count/type; "+
+			"consider SET GLOBAL binlog_row_metadata=FULL for stronger consistency check", v)
+	case "FULL":
+		hlog.Info(ctx, "binlog_row_metadata=FULL: column names available, schema consistency check enabled")
+	}
 }

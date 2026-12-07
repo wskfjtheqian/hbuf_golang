@@ -2,15 +2,12 @@ package canal
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/go-mysql-org/go-mysql/replication"
 	"github.com/go-mysql-org/go-mysql/utils"
-	gosqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/ddl"
@@ -204,18 +201,6 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 	return nil
 }
 
-// missTableTTL 表结构重载确认未命中（库表确已 DROP）后的重试间隔：TTL 内直接
-// 跳过不再重查源库，避免历史 binlog 大量事件反复查询；过期后重试一次重载兜底。
-const missTableTTL = time.Minute
-
-// missEntry 结构重载未命中记录：last 为确认时间，ttl 为下次重试前静默跳过的时长。
-// 表确已 DROP 用 missTableTTL；源库瞬态错误（连接/查询失败）用 UnknownTableRetryPeriod
-// 快速重试，避免故障期间真实存在的表的 DML 被长时间静默丢弃。
-type missEntry struct {
-	last time.Time
-	ttl  time.Duration
-}
-
 func (c *Canal) handleRowsEvent(ctx context.Context, e *replication.BinlogEvent) error {
 	ev := e.Event.(*replication.RowsEvent)
 
@@ -223,22 +208,19 @@ func (c *Canal) handleRowsEvent(ctx context.Context, e *replication.BinlogEvent)
 	schemaName := string(ev.Table.Schema)
 	tableName := string(ev.Table.Table)
 
+	var t *ddl.Table
 	c.dbLock.RLock()
 	db := c.database
+	if len(db.Map) > 0 && db.Map[schemaName] != nil {
+		tables := db.Map[schemaName]
+		if len(tables.Map) > 0 && tables.Map[tableName] != nil {
+			t = tables.Map[tableName]
+		}
+	}
 	c.dbLock.RUnlock()
-	if db.Map == nil {
-		// 结构从未加载（Dump/GetDatabase 未执行或失败）：跳过会让全部 DML 静默
-		// 丢失，属初始化错误，终止同步并上报。
+	if t == nil {
 		hlog.Error(ctx, "handle rows event %s.%s: database structure not loaded", schemaName, tableName)
 		return errors.Errorf("database structure not loaded: %s.%s", schemaName, tableName)
-	}
-	// 结构为空（全部库 DROP 或空快照）同样走 locateTable：源库仍存在的表经重载
-	// 兜底动态补齐结构，确已 DROP 的由 miss 缓存节流跳过。
-	t := c.locateTable(ctx, e.Header, schemaName, tableName)
-	if t == nil {
-		// 库表已 DROP（从旧位点恢复时重放到 DROP 之后的事件）或结构重载失败：
-		// 跳过，位点照常推进（位点由 XID/GTID 事件推进，不依赖 RowsEvent）。
-		return nil
 	}
 
 	var action Action
@@ -255,60 +237,6 @@ func (c *Canal) handleRowsEvent(ctx context.Context, e *replication.BinlogEvent)
 
 	events := newRowsEvent(schemaName, t, action, ev.Rows, e.Header, ev.Table)
 	return c.eventHandler.OnRow(events)
-}
-
-// locateTable 定位行事件对应的表结构。结构缺失时（DROP 后从旧位点恢复重放历史
-// 事件，或结构快照过期/遗漏）先从源库重载一次结构兜底；重载仍缺失则记录 miss：
-// 表确已 DROP 记长 TTL（missTableTTL），源库瞬态错误记短 TTL 快速重试，TTL 内
-// 直接跳过（不打日志），避免每个事件都重查源库与刷日志。返回 nil 表示应跳过。
-func (c *Canal) locateTable(ctx context.Context, header *replication.EventHeader, schemaName, tableName string) *ddl.Table {
-	c.dbLock.RLock()
-	s := c.database.Map[schemaName]
-	var t *ddl.Table
-	if s != nil {
-		t = FindTable(s, tableName)
-	}
-	c.dbLock.RUnlock()
-	if t != nil {
-		return t
-	}
-
-	key := schemaName + "." + tableName
-	now := time.Now()
-	c.missLock.Lock()
-	if e, ok := c.missTable[key]; ok && now.Sub(e.last) < e.ttl {
-		c.missLock.Unlock()
-		return nil
-	}
-	delete(c.missTable, key) // 过期即清（惰性淘汰），重载后按结果决定是否重记
-	c.missLock.Unlock()
-
-	// 重载兜底：库表可能刚被 CREATE（结构遗漏）或 ALTER（结构过期）。
-	t, err := c.GetTable(c.ctx, schemaName, tableName)
-	if err == nil && t != nil {
-		return c.upsertTable(schemaName, t)
-	}
-
-	// 重载未命中：区分"表确已 DROP"与"源库瞬态错误"决定重试 TTL。
-	ttl := missTableTTL
-	if err != nil && !isTableNotExist(err) {
-		// 连接/查询等瞬态错误：短 TTL 快速重试，避免真实表的 DML 被静默丢弃。
-		ttl = UnknownTableRetryPeriod
-		hlog.Warn(ctx, "reload table %s at pos %d failed, retry after %v: %v", key, header.LogPos, ttl, err)
-	} else {
-		hlog.Warn(ctx, "skip rows event %s at pos %d: structure not found after reload", key, header.LogPos)
-	}
-	c.missLock.Lock()
-	c.missTable[key] = missEntry{last: now, ttl: ttl}
-	c.missLock.Unlock()
-	return nil
-}
-
-// isTableNotExist 判断错误是否由表不存在引起（MySQL 错误码 1146）；其他错误
-// （连接失败、超时、权限等）视为源库瞬态错误。
-func isTableNotExist(err error) bool {
-	var me *gosqldriver.MySQLError
-	return stderrors.As(err, &me) && me.Number == 1146
 }
 
 // upsertTable 把重载到的表结构写入内存结构（库不存在则创建），保持 Map 与
