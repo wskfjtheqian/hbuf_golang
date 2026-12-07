@@ -101,7 +101,11 @@ func (d *Doris) getMonitor() *canal.Monitor {
 // SetConfig 设置配置并启动 goroutine 执行上传逻辑。
 func (d *Doris) SetConfig(ctx context.Context, cfg *Config) error {
 	d.cfg.Store(cfg)
-	d.logDir = cfg.LogDir
+	var err error
+	d.logDir, err = filepath.Abs(cfg.LogDir)
+	if err != nil {
+		return herror.Wrap(err)
+	}
 	// 扫描间隔零值回退默认 1s（与 canal 端默认 flush 间隔对齐）。
 	if cfg.ScanInterval > 0 {
 		d.scanInterval = cfg.ScanInterval

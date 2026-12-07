@@ -68,59 +68,78 @@ func columnTypeName(col *ddl.Column) string {
 }
 
 // valueToString 处理 nil/ptr/[]byte/string/numeric 等值类型
-func valueToString(col *ddl.Column, tableName string, v any) string {
-	if v == nil {
-		return "NULL"
+func valueToString(col *ddl.Column, tableName string, val any) string {
+	if val != nil {
+		if reflect.TypeOf(val).Kind() == reflect.Ptr {
+			rv := reflect.ValueOf(val)
+			if rv.IsNil() {
+				val = nil
+			} else {
+				val = rv.Elem().Interface()
+			}
+		}
 	}
-	if reflect.TypeOf(v).Kind() == reflect.Ptr {
-		v = reflect.ValueOf(v).Elem().Interface()
-	}
-	if v == nil {
-		return "NULL"
-	}
-	switch t := v.(type) {
-	case int8:
-		return strconv.FormatInt(int64(t), 10)
-	case int16:
-		return strconv.FormatInt(int64(t), 10)
-	case int32:
-		return strconv.FormatInt(int64(t), 10)
-	case int64:
-		return strconv.FormatInt(t, 10)
-	case uint8:
-		return strconv.FormatInt(int64(t), 10)
-	case uint16:
-		return strconv.FormatInt(int64(t), 10)
-	case uint32:
-		return strconv.FormatInt(int64(t), 10)
-	case uint64:
-		return strconv.FormatUint(t, 10)
-	case int:
-		return strconv.FormatInt(int64(t), 10)
-	case float32:
-		return strconv.FormatFloat(float64(t), 'f', -1, 32)
-	case float64:
-		return strconv.FormatFloat(t, 'f', -1, 64)
-	case []byte:
-		return bytesToString(col, tableName, t)
-	case string:
-		return bytesToString(col, tableName, []byte(t))
-	default:
-		return fmt.Sprint(v)
-	}
-}
 
-// bytesToString 处理 []byte 值：日期/时间类型替换零日期，透传列直通，bitmap 列解为置位索引列表，其余字节类型 base64。
-func bytesToString(col *ddl.Column, tableName string, val []byte) string {
 	typ := columnValueType(col)
 	if typ == "bit" || typ == "string" {
-		return base64.StdEncoding.EncodeToString(val)
+		if val == nil {
+			return "\\N"
+		}
+		switch t := val.(type) {
+		case []byte:
+			return base64.StdEncoding.EncodeToString(t)
+		case string:
+			return base64.StdEncoding.EncodeToString([]byte(t))
+		}
+		return ""
 	} else if typ == "bitmap32" || typ == "bitmap64" {
-		return bitmapToString(tableName, col.Name, val, typ == "bitmap32")
+		if val == nil {
+			return "\\N"
+		}
+		if val, ok := val.([]byte); ok {
+			return bitmapToString(tableName, col.Name, val, typ == "bitmap32")
+		}
+		return ""
 	} else if typ == "date" || typ == "datetime" || typ == "timestamp" {
-		return strings.ReplaceAll(string(val), "0000-00-00", "1970-01-01")
+		if val == nil {
+			return "\\N"
+		}
+		if val, ok := val.([]byte); ok {
+			return strings.ReplaceAll(string(val), "0000-00-00", "1970-01-01")
+		}
+		return ""
+	} else {
+		if val == nil {
+			// 数值类列 NULL：空字段也可被 CSV 层解析为 NULL，但 \N 标记更明确。
+			return "\\N"
+		}
+		switch t := val.(type) {
+		case int8:
+			return strconv.FormatInt(int64(t), 10)
+		case int16:
+			return strconv.FormatInt(int64(t), 10)
+		case int32:
+			return strconv.FormatInt(int64(t), 10)
+		case int64:
+			return strconv.FormatInt(t, 10)
+		case uint8:
+			return strconv.FormatInt(int64(t), 10)
+		case uint16:
+			return strconv.FormatInt(int64(t), 10)
+		case uint32:
+			return strconv.FormatInt(int64(t), 10)
+		case uint64:
+			return strconv.FormatUint(t, 10)
+		case int:
+			return strconv.FormatInt(int64(t), 10)
+		case float32:
+			return strconv.FormatFloat(float64(t), 'f', -1, 32)
+		case float64:
+			return strconv.FormatFloat(t, 'f', -1, 64)
+		default:
+			return fmt.Sprint(val)
+		}
 	}
-	return string(val)
 }
 
 // bitmapToString Bitmap 类型数据转为逗号分隔的置位索引字符串后 base64

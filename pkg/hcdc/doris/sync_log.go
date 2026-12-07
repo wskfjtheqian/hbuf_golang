@@ -28,57 +28,52 @@ func logColumnToDorisType(col *ddl.Column) (string, string) {
 	}
 	args := col.Args
 	switch args.TypeCode {
-	case uint8(pmysql.TypeTiny):
+	case pmysql.TypeTiny:
 		return "TINYINT", "(4)"
-	case uint8(pmysql.TypeShort):
+	case pmysql.TypeShort:
 		return "SMALLINT", "(5)"
-	case uint8(pmysql.TypeInt24):
+	case pmysql.TypeInt24:
 		return "INT", "(11)"
-	case uint8(pmysql.TypeLong):
+	case pmysql.TypeLong:
 		return "INT", "(11)"
-	case uint8(pmysql.TypeLonglong):
+	case pmysql.TypeLonglong:
 		return "BIGINT", "(20)"
-	case uint8(pmysql.TypeFloat):
+	case pmysql.TypeFloat:
 		return "FLOAT", ""
-	case uint8(pmysql.TypeDouble):
+	case pmysql.TypeDouble:
 		return "DOUBLE", ""
-	case uint8(pmysql.TypeNewDecimal):
+	case pmysql.TypeNewDecimal:
 		if args.Length == nil || args.Scale == nil {
 			return "DECIMALV3", "(9, 0)"
 		}
 		return "DECIMALV3", "(" + strconv.Itoa(int(*args.Length)) + ", " + strconv.Itoa(int(*args.Scale)) + ")"
-	case uint8(pmysql.TypeDate), uint8(pmysql.TypeNewDate):
+	case pmysql.TypeDate, uint8(pmysql.TypeNewDate):
 		return "DATEV2", ""
-	case uint8(pmysql.TypeDatetime), uint8(pmysql.TypeTimestamp):
+	case pmysql.TypeDatetime, uint8(pmysql.TypeTimestamp):
 		return "DATETIMEV2", ""
-	case uint8(pmysql.TypeDuration):
+	case pmysql.TypeDuration:
 		return "TIME", ""
-	case uint8(pmysql.TypeYear):
+	case pmysql.TypeYear:
 		return "SMALLINT", ""
-	case uint8(pmysql.TypeVarchar), uint8(pmysql.TypeVarString), uint8(pmysql.TypeString):
-		// MySQL VARCHAR/CHAR 长度按字符计，Doris VARCHAR 按字节计：中文等
-		// 多字节字符会超限（如 varchar(512) 存 362 个汉字 = 1086 字节被过滤）。
-		// 长度放大 4 倍（UTF-8 单字符上限）并封顶 65533（Doris VARCHAR 上限）。
+	case pmysql.TypeVarchar, uint8(pmysql.TypeVarString), uint8(pmysql.TypeString):
 		if args.Length == nil || *args.Length <= 0 {
 			return "VARCHAR", "(255)"
 		}
-		n := int64(*args.Length) * 4
-		if n > 65533 {
-			n = 65533
-		}
+		n := min(int64(*args.Length)*4, 65533)
 		return "VARCHAR", "(" + strconv.FormatInt(n, 10) + ")"
-	case uint8(pmysql.TypeTinyBlob), uint8(pmysql.TypeBlob), uint8(pmysql.TypeMediumBlob), uint8(pmysql.TypeLongBlob):
-		// 文本类（有字符集）退化 STRING，二进制类退化 VARIANT。
-		if args.Charset == "" || args.Charset == "binary" {
+	case pmysql.TypeTinyBlob, pmysql.TypeBlob, pmysql.TypeMediumBlob, pmysql.TypeLongBlob:
+		// 仅显式 binary 字符集的列才是二进制数据；charset 为空表示继承表级字符集
+		// （文本类，如 TEXT 列列级 charset 为空），映射 STRING。误判 VARIANT 会导致
+		// 空串等非 JSON 值被 Doris 解析为 NULL。
+		if args.Charset == "binary" {
 			return "VARIANT", ""
 		}
 		return "STRING", ""
-	case uint8(pmysql.TypeJSON):
+	case pmysql.TypeJSON:
 		return "JSON", ""
-	case uint8(pmysql.TypeEnum), uint8(pmysql.TypeSet):
-		// Doris 无原生枚举/集合类型，退化为 VARCHAR。
+	case pmysql.TypeEnum, pmysql.TypeSet:
 		return "VARCHAR", "(255)"
-	case uint8(pmysql.TypeGeometry):
+	case pmysql.TypeGeometry:
 		return "STRING", ""
 	default:
 		return "VARIANT", ""
