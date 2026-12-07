@@ -118,6 +118,12 @@ func valueToString(col *ddl.Column, tableName string, val any) string {
 			return "\\N"
 		}
 		switch t := val.(type) {
+		// decimal 等类型在 go-mysql 行解码时是字符串字节（如 "0.000000"），
+		// 直接透传；否则 fmt.Sprint 会把 []byte 输出为 [48 46 48...] 被 Doris 过滤。
+		case []byte:
+			return string(t)
+		case string:
+			return t
 		case int8:
 			return strconv.FormatInt(int64(t), 10)
 		case int16:
