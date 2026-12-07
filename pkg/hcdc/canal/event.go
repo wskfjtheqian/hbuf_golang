@@ -119,7 +119,6 @@ func (h *LogEvent) String() string {
 }
 
 func (h *LogEvent) OnRow(event *RowsEvent) error {
-	hlog.Debug(hlog.NewContext(), "OnRow event: %s", event.String())
 	row := ddl.Row{
 		SchemaName: event.Schema,
 	}

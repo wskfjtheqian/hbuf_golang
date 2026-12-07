@@ -104,8 +104,12 @@ func valueToString(col *ddl.Column, tableName string, val any) string {
 		if val == nil {
 			return "\\N"
 		}
-		if val, ok := val.([]byte); ok {
-			return strings.ReplaceAll(string(val), "0000-00-00", "1970-01-01")
+		// 时间值依 binlog 解析配置可能为 []byte 或 string（ParseTime=false 时为 string），两者都做零日期替换。
+		if v, ok := val.([]byte); ok {
+			return strings.ReplaceAll(string(v), "0000-00-00", "1970-01-01")
+		}
+		if s, ok := val.(string); ok {
+			return strings.ReplaceAll(s, "0000-00-00", "1970-01-01")
 		}
 		return ""
 	} else {
@@ -174,11 +178,9 @@ func bitmapToString(tableName string, name string, val []byte, bitmap32 bool) st
 
 // rowToStrings 把行值转换为字符串列表
 func rowToStrings(table *ddl.Table, values []any) []string {
-	var tableName string
-
 	row := make([]string, 0, len(values))
 	for i, v := range values {
-		row = append(row, valueToString(&table.Columns[i], tableName, v))
+		row = append(row, valueToString(&table.Columns[i], table.Name, v))
 	}
 	return row
 }
