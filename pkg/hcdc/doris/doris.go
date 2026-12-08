@@ -324,8 +324,7 @@ func parseLogFileName(name string) (canal.InstanceId, int64, error) {
 }
 
 // recordBacklog 统计日志目录中按实例聚合的待处理文件积压（文件数/字节数与最老
-// 文件落盘时间戳），供监控端计算采集到消费的滞后；无文件时清零全部已登记实例
-// 的积压（避免旧快照残留误导监控）。
+// 文件落盘时间戳），供监控端计算采集到消费的滞后。每次扫描清零没有待处理文件的实例。
 func (d *Doris) recordBacklog(files []string) {
 	m := d.getMonitor()
 	if m == nil {
@@ -356,11 +355,10 @@ func (d *Doris) recordBacklog(files []string) {
 			st.oldestNano = nano
 		}
 	}
-	if len(stats) == 0 {
-		for _, id := range m.InstanceIds() {
+	for _, id := range m.InstanceIds() {
+		if _, pending := stats[id]; !pending {
 			m.Backlog(id, 0, 0, 0)
 		}
-		return
 	}
 	for id, st := range stats {
 		m.Backlog(id, st.files, st.bytes, st.oldestNano)

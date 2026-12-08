@@ -1,4 +1,7 @@
 # hcdc 同步配置文件：源 MariaDB -> 本地日志 -> Doris。
+# 默认连接 game_dev 的本地端口。
+LogDir: ./logs                    # 所有 Canal 写入和 Doris 消费共用的日志目录
+
 Canals:
   - Host: 127.0.0.1:3316          # 源库地址 host:port
     User: root                    # 源库用户名
@@ -13,16 +16,14 @@ Canals:
     IncludeTables: [ ]             # 同步的表（正则列表，空表示库内全部表）
     ExcludeTables: [ ]             # 排除的表（正则列表）
     InstanceId: 1                 # 源实例 ID（日志文件名与位点归属）
-    LogDir: ./logs                # 日志目录（canal 写入 / Doris 消费共用）
     BatchSize: 10000              # dump 全量每批行数（默认 10000，上限 100000）
 
 Doris:
-  Host: 127.0.0.1:9430            # Doris FE 地址 host:port
+  Host: 127.0.0.1:9130            # Doris FE 地址 host:port
   Username: root                  # Doris 用户名
   Password: ""                    # Doris 密码（默认空密码）
   Schema: ""                      # 连接初始库（可空）
-  LoadURL: http://127.0.0.1:8440/ # Stream Load 上传地址
-  LogDir: ./logs                  # 日志消费目录（与 canal 端同目录）
+  LoadURL: http://127.0.0.1:8140/ # Stream Load 上传地址
   SchemaPrefix: ""                # 目标库名前缀（源库名拼接该前缀作为目标库名）
   MaxBadConnRetries: 3            # ErrBadConn 重试次数
   Params: "interpolateParams=true"     # SQL 参数

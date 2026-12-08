@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HCDC 同步监控</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page: #101418;
+      --panel: #171d23;
+      --tile: #1b232b;
+      --line: #303c47;
+      --text: #eef4f8;
+      --muted: #a9b8c6;
+      --healthy: #83e1ba;
+      --warning: #f5ce80;
+      --accent: #72cec9;
+      font: 15px/1.5 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--page); color: var(--text); }
+    main { max-width: 1480px; margin: 0 auto; padding: 28px clamp(12px, 3vw, 36px) 40px; }
+    h1, h2, h3, p, dl, dd { margin: 0; }
+    h1 { font-size: clamp(21px, 2.4vw, 29px); letter-spacing: .015em; }
+    h2 { font-size: 16px; font-weight: 650; }
+    h3 { font-size: 14px; font-weight: 650; }
+    .page-header, .panel-header, .toolbar, .section-heading {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .page-header, .panel-header, .section-heading { justify-content: space-between; flex-wrap: wrap; }
+    .page-header { margin-bottom: 18px; }
+    .toolbar { flex-wrap: wrap; color: var(--muted); font-size: 13px; }
+    .refresh-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .refresh-time time { color: var(--text); }
+    button, select {
+      color: var(--text);
+      background: var(--tile);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 6px 10px;
+      min-height: 34px;
+      font: inherit;
+    }
+    button { cursor: pointer; }
+    button:disabled, select:disabled { opacity: .55; cursor: default; }
+    button:hover:not(:disabled), select:hover:not(:disabled) { border-color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .panel {
+      margin-top: 14px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .panel-header {
+      min-height: 59px;
+      padding: 12px 19px;
+      border-bottom: 1px solid var(--line);
+    }
+    .panel-header h2 { padding-left: 11px; border-left: 3px solid var(--accent); }
+    .panel-body { padding: 18px; }
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--muted);
+      font-size: 13px;
+      white-space: nowrap;
+    }
+    .status::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .status[data-state="healthy"] { color: var(--healthy); }
+    .status[data-state="warning"] { color: var(--warning); }
+    #instance { max-width: min(300px, 65vw); }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .metric {
+      min-width: 0;
+      min-height: 96px;
+      padding: 13px 15px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--tile);
+    }
+    .metric dt, .secondary { color: var(--muted); font-size: 13px; }
+    .value {
+      margin-top: 5px;
+      font-size: clamp(18px, 1.55vw, 24px);
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+    .unit { color: var(--muted); font-size: 12px; font-weight: 400; }
+    .secondary { margin-top: 3px; font-variant-numeric: tabular-nums; }
+    .position { display: grid; align-content: start; grid-template-columns: max-content 1fr; gap: 6px 7px; }
+    .position dd { font: 12px/1.6 ui-monospace, monospace; overflow-wrap: anywhere; min-width: 0; }
+    .snapshots { margin-top: 21px; }
+    .section-heading { margin-bottom: 7px; }
+    #snapshot-total { color: var(--muted); font-size: 13px; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; min-width: 540px; }
+    th, td { padding: 8px; border-bottom: 1px solid var(--line); font-size: 13px; }
+    th { color: var(--muted); font-weight: 500; }
+    th:not(:first-child), td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+    .empty { color: var(--muted); text-align: center; padding: 15px 8px; }
+    .message { margin-top: 10px; color: var(--warning); font-size: 13px; }
+    #refresh-error { margin: 0 0 10px; }
+    @media (max-width: 1000px) {
+      .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 520px) {
+      main { padding-top: 18px; }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+      .panel-header, .panel-body { padding: 11px; }
+      .metric { padding: 11px; min-height: 78px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <h1>HCDC 同步监控</h1>
+      <div class="toolbar">
+        <span class="refresh-time">上次刷新 <time id="updated-at">—</time></span>
+        <label for="interval">刷新间隔</label>
+        <select id="interval">
+          <option value="1000">1 秒</option>
+          <option value="5000" selected>5 秒</option>
+          <option value="10000">10 秒</option>
+          <option value="30000">30 秒</option>
+          <option value="0">手动</option>
+        </select>
+        <button id="refresh" type="button">立即刷新</button>
+      </div>
+    </header>
+    <p id="refresh-error" class="message" role="alert" hidden></p>
+
+    <section class="panel" aria-labelledby="doris-heading">
+      <header class="panel-header">
+        <h2 id="doris-heading">Doris 模块</h2>
+        <span id="doris-status" class="status">正在加载</span>
+      </header>
+      <div class="panel-body">
+        <dl id="doris-metrics" class="metrics"></dl>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="source-heading">
+      <header class="panel-header">
+        <h2 id="source-heading">源实例模块</h2>
+        <div class="toolbar">
+          <span id="source-status" class="status">正在加载</span>
+          <label for="instance">源实例</label>
+          <select id="instance" disabled><option value="">—</option></select>
+        </div>
+      </header>
+      <div class="panel-body">
+        <dl id="source-metrics" class="metrics">
+          <div class="metric position" id="position-metric">
+            <dt>持久位点</dt><dd id="persisted-gtid">—</dd>
+            <dt>内存位点</dt><dd id="synced-gtid">—</dd>
+          </div>
+        </dl>
+        <p id="position-error" class="message" hidden></p>
+        <div class="snapshots">
+          <div class="section-heading">
+            <h3 id="snapshot-heading">建表快照</h3>
+            <span id="snapshot-total">—</span>
+          </div>
+          <div class="table-scroll" tabindex="0" role="region" aria-labelledby="snapshot-heading">
+            <table aria-labelledby="snapshot-heading">
+              <thead>
+                <tr>
+                  <th scope="col">库名</th>
+                  <th scope="col">快照表数</th>
+                  <th scope="col">记录数（含历史版本）</th>
+                  <th scope="col">最新快照时间</th>
+                </tr>
+              </thead>
+              <tbody id="snapshot-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const byId = (id) => document.getElementById(id);
+    const interval = byId("interval");
+    const instance = byId("instance");
+    const refreshButton = byId("refresh");
+    const count = new Intl.NumberFormat("zh-CN");
+    const decimals = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+    const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+    let refreshTimer;
+    let pendingRequest;
+    let dataLoaded = false;
+
+    function bytes(value) {
+      const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+      let unit = 0;
+      while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit++;
+      }
+      return decimals.format(value) + " " + units[unit];
+    }
+
+    function duration(seconds) {
+      const parts = [];
+      for (const [length, unit] of [[86400, "d"], [3600, "h"], [60, "m"]]) {
+        if (seconds >= length) {
+          parts.push(Math.floor(seconds / length) + unit);
+          seconds %= length;
+        }
+      }
+      parts.push(seconds + "s");
+      return parts.join(" ");
+    }
+
+    const formatCount = (value) => count.format(value);
+    const formatActivity = (value) => value >= 0 ? duration(value) : "—";
+
+    function addMetrics(container, definitions, before = null) {
+      return definitions.map(([key, label, format, unit, secondaryText]) => {
+        const tile = document.createElement("div");
+        tile.className = "metric";
+        const title = document.createElement("dt");
+        title.textContent = label;
+        const reading = document.createElement("dd");
+        reading.className = "value";
+        const value = document.createElement("span");
+        const suffix = document.createElement("span");
+        suffix.className = "unit";
+        reading.append(value, suffix);
+        tile.append(title, reading);
+        const secondary = document.createElement("dd");
+        secondary.className = "secondary";
+        if (secondaryText) tile.append(secondary);
+        container.insertBefore(tile, before);
+        return (snapshot) => {
+          const number = snapshot?.[key];
+          const display = typeof number === "number" ? format(number) : "—";
+          value.textContent = display;
+          suffix.textContent = unit && display !== "—" ? " " + unit : "";
+          if (secondaryText) secondary.textContent = snapshot ? secondaryText(snapshot) : "";
+        };
+      });
+    }
+
+    const dorisMetrics = addMetrics(byId("doris-metrics"), [
+      ["uploadRows", "上传行数", formatCount, "行"],
+      ["uploadBytes", "上传字节", bytes],
+      ["uploadFiles", "上传文件数", formatCount, "个"],
+      ["uploadAvgMs", "上传平均耗时", formatCount, "ms", (s) => "最大 " + count.format(s.uploadMaxMs) + " ms"],
+      ["uploadErrors", "上传错误", formatCount, "次"],
+      ["pendingFiles", "积压文件", formatCount, "个", (s) => bytes(s.pendingBytes)],
+    ]);
+    const sourceMetrics = addMetrics(byId("source-metrics"), [
+      ["uptimeSeconds", "运行时长", duration],
+      ["captureRows", "采集行数", formatCount, "行"],
+      ["captureBytes", "采集字节", bytes],
+      ["captureErrors", "采集错误", formatCount, "次"],
+      ["replicationDelaySeconds", "复制延迟", duration],
+      ["createTable", "建表", formatCount, "次"],
+      ["alterTable", "改表", formatCount, "次"],
+      ["dropTable", "删表", formatCount, "次"],
+      ["ddlErrors", "DDL 错误", formatCount, "次"],
+      ["scanErrors", "扫描错误", formatCount, "次"],
+      ["lastActiveSeconds", "最后活跃", formatActivity, "前"],
+    ], byId("position-metric"));
+
+    function showStatus(id, label, state = "") {
+      const status = byId(id);
+      status.textContent = label;
+      status.dataset.state = state;
+    }
+
+    function showMessage(id, message) {
+      const element = byId(id);
+      element.textContent = message || "";
+      element.hidden = !message;
+    }
+
+    function renderInstances(instances, selectedId) {
+      const options = instances.map((entry) => new Option(
+        `实例 ${entry.instanceId}${entry.host ? " · " + entry.host : ""}`,
+        String(entry.instanceId)
+      ));
+      if (!options.length) options.push(new Option("无源实例", ""));
+      const optionsChanged = options.length !== instance.length || options.some((option, index) => {
+        const existing = instance.options[index];
+        return option.value !== existing.value || option.text !== existing.text;
+      });
+      if (optionsChanged) instance.replaceChildren(...options);
+      instance.value = instances.length ? String(selectedId ?? instances[0].instanceId) : "";
+      instance.disabled = !instances.length;
+    }
+
+    function renderSnapshots(snapshots, emptyMessage) {
+      const body = byId("snapshot-rows");
+      body.replaceChildren();
+      byId("snapshot-total").textContent = snapshots ? `记录 ${count.format(snapshots.total)} 条` : "—";
+      for (const row of snapshots?.schemas ?? []) {
+        const tr = body.insertRow();
+        for (const value of [row.schemaName, count.format(row.tableCount), count.format(row.rowCount), row.latestAt || "—"]) {
+          tr.insertCell().textContent = value;
+        }
+      }
+      if (!body.rows.length) {
+        const cell = body.insertRow().insertCell();
+        cell.colSpan = 4;
+        cell.className = "empty";
+        cell.textContent = emptyMessage || "暂无快照记录";
+      }
+    }
+
+    function renderPosition(position, error) {
+      byId("persisted-gtid").textContent = position?.persistedGtid || "—";
+      byId("synced-gtid").textContent = position?.syncedGtid || "—";
+      showMessage("position-error", error);
+    }
+
+    function render(data) {
+      const instances = data.instances ?? [];
+      const source = instances.length ? data.source : null;
+      renderInstances(instances, data.instanceId ?? source?.instanceId);
+      dorisMetrics.forEach((update) => update(data.doris));
+      sourceMetrics.forEach((update) => update(source));
+      renderPosition(data.position, data.positionError);
+      renderSnapshots(data.snapshotsError ? null : data.snapshots, data.snapshotsError);
+
+      if (data.positionError || data.snapshotsError) {
+        showStatus("doris-status", "部分数据不可用", "warning");
+      } else if (data.doris.uploadErrors || data.doris.scanErrors) {
+        showStatus("doris-status", "已记录同步错误", "warning");
+      } else {
+        showStatus("doris-status", "未记录同步错误", "healthy");
+      }
+
+      if (!source) {
+        showStatus("source-status", "无源实例");
+      } else if (source.captureErrors || source.ddlErrors || source.scanErrors) {
+        showStatus("source-status", "已记录同步错误", "warning");
+      } else if (source.lastActiveSeconds < 0) {
+        showStatus("source-status", "等待采集");
+      } else {
+        showStatus("source-status", "未记录同步错误", "healthy");
+      }
+      const updatedAt = new Date(data.updatedAt);
+      byId("updated-at").dateTime = data.updatedAt;
+      byId("updated-at").textContent = clock.format(updatedAt);
+      showMessage("refresh-error", "");
+    }
+
+    function scheduleRefresh() {
+      clearTimeout(refreshTimer);
+      const delay = Number(interval.value);
+      if (delay && !pendingRequest) refreshTimer = setTimeout(refresh, delay);
+    }
+
+    async function refresh() {
+      clearTimeout(refreshTimer);
+      pendingRequest?.abort();
+      const request = new AbortController();
+      pendingRequest = request;
+      refreshButton.disabled = true;
+      const timeout = setTimeout(() => request.abort(), 15000);
+      try {
+        const url = new URL("/api/monitor", window.location.origin);
+        if (instance.value) url.searchParams.set("instanceId", instance.value);
+        const response = await fetch(url, { signal: request.signal, cache: "no-store" });
+        if (!response.ok) throw new Error("monitor request failed");
+        const data = await response.json();
+        if (pendingRequest !== request) return;
+        render(data);
+        dataLoaded = true;
+      } catch {
+        if (pendingRequest !== request) return;
+        showStatus("doris-status", "刷新失败", "warning");
+        showStatus("source-status", "刷新失败", "warning");
+        showMessage("refresh-error", dataLoaded
+          ? "刷新失败，已显示的数据停留在上次成功刷新。"
+          : "暂时无法读取监控数据，请稍后重试。");
+      } finally {
+        clearTimeout(timeout);
+        if (pendingRequest === request) {
+          pendingRequest = null;
+          refreshButton.disabled = false;
+          scheduleRefresh();
+        }
+      }
+    }
+
+    dorisMetrics.forEach((update) => update(null));
+    sourceMetrics.forEach((update) => update(null));
+    renderSnapshots(null, "正在读取快照");
+    refreshButton.addEventListener("click", refresh);
+    interval.addEventListener("change", scheduleRefresh);
+    instance.addEventListener("change", () => {
+      showStatus("source-status", "正在加载");
+      sourceMetrics.forEach((update) => update(null));
+      renderPosition(null);
+      renderSnapshots(null, "正在读取快照");
+      refresh();
+    });
+    refresh();
+  </script>
+</body>
+</html>

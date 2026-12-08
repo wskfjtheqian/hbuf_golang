@@ -7,6 +7,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,10 +26,10 @@ var (
 	mysqlHost    = flag.String("mysql", envOr("CDC_MYSQL_HOST", "127.0.0.1:3316"), "MySQL/MariaDB 源地址 host:port")
 	mysqlUser    = flag.String("mysql-user", envOr("CDC_MYSQL_USER", "root"), "源库用户名")
 	mysqlPass    = flag.String("mysql-pass", envOr("CDC_MYSQL_PASS", "123456"), "源库密码")
-	dorisHost    = flag.String("doris", envOr("CDC_DORIS_HOST", "127.0.0.1:9430"), "Doris FE 地址 host:port")
+	dorisHost    = flag.String("doris", envOr("CDC_DORIS_HOST", "127.0.0.1:9130"), "Doris FE 地址 host:port")
 	dorisUser    = flag.String("doris-user", envOr("CDC_DORIS_USER", "root"), "Doris 用户名")
 	dorisPass    = flag.String("doris-pass", envOr("CDC_DORIS_PASS", ""), "Doris 密码")
-	dorisLoad    = flag.String("doris-load", envOr("CDC_DORIS_LOAD_URL", "http://127.0.0.1:8440/"), "Doris Stream Load 地址")
+	dorisLoad    = flag.String("doris-load", envOr("CDC_DORIS_LOAD_URL", "http://127.0.0.1:8140/"), "Doris Stream Load 地址")
 	logDir       = flag.String("log-dir", envOr("CDC_LOG_DIR", "./logs"), "本地日志缓冲目录（canal 写入 / Doris 消费共用）")
 	schemas      = flag.String("schemas", envOr("CDC_SCHEMAS", "^game$,^game_in$,^game_usa$"), "源库名正则列表（逗号分隔）")
 	instanceID   = flag.Int64("instance-id", 1, "源实例 ID（日志文件名与位点归属）")
@@ -37,6 +38,7 @@ var (
 	duration     = flag.Duration("duration", 5*time.Second, "日志切隔时间间隔（最小值 2s）")
 	scanInterval = flag.Duration("scan-interval", time.Second, "日志目录扫描间隔（最小值 1s）")
 	reportEvery  = flag.Duration("report", 10*time.Second, "指标打印间隔")
+	monitorAddr  = flag.String("monitor-addr", envOr("CDC_MONITOR_ADDR", "127.0.0.1:8080"), "监控 HTTP 监听地址，空字符串关闭")
 	configPath   = flag.String("config", defaultConfigPath(), "YAML 配置文件路径（默认 ./config.yaml，存在则自动加载；显式指定或 CDC_CONFIG 环境变量指定时文件必须存在）")
 )
 
@@ -75,7 +77,10 @@ func main() {
 				os.Exit(1)
 			}
 			cfg = fileCfg
-			applyFlagDefaults(cfg) // YAML 只写差异部分，零值字段用命令行参数补齐
+			if err := applyFlagDefaults(cfg); err != nil {
+				hlog.Error(ctx, "配置校验失败: %v", err)
+				os.Exit(1)
+			}
 			configSource = "yaml:" + *configPath
 			hlog.Info(ctx, "已加载 YAML 配置: %s", *configPath)
 		}
@@ -92,10 +97,24 @@ func main() {
 	id := cfg.Canals[0].InstanceId
 	hlog.Info(ctx, "=== hcdc 同步启动 === config=%s canals=%d doris=%s", configSource, len(cfg.Canals), cfg.Doris.Host)
 
+	var monitorListener net.Listener
+	if *monitorAddr != "" {
+		var err error
+		monitorListener, err = net.Listen("tcp", *monitorAddr)
+		if err != nil {
+			hlog.Error(ctx, "监控服务监听失败: %v", err)
+			os.Exit(1)
+		}
+	}
+
 	e := hcdc.NewEngine(ctx)
 	if err := e.SetConfig(ctx, cfg); err != nil {
 		hlog.Error(ctx, "Engine 启动失败: %v", err)
 		os.Exit(1)
+	}
+	if monitorListener != nil {
+		stopMonitor := serveMonitor(ctx, monitorListener, e)
+		defer stopMonitor()
 	}
 
 	ticker := time.NewTicker(*reportEvery)
@@ -137,6 +156,7 @@ func configFlagSet() bool {
 // buildFlagConfig 用命令行参数组装配置（未指定 -config 时的完整配置）。
 func buildFlagConfig() *hcdc.Config {
 	return &hcdc.Config{
+		LogDir: *logDir,
 		Canals: []canal.Config{
 			{
 				Host:           *mysqlHost,
@@ -146,7 +166,6 @@ func buildFlagConfig() *hcdc.Config {
 				Flavor:         *flavor,
 				IncludeSchemas: splitSchemas(*schemas),
 				InstanceId:     canal.InstanceId(*instanceID),
-				LogDir:         *logDir,
 				Duration:       *duration,
 			},
 		},
@@ -155,7 +174,7 @@ func buildFlagConfig() *hcdc.Config {
 			Username:     *dorisUser,
 			Password:     *dorisPass,
 			LoadURL:      *dorisLoad,
-			LogDir:       *logDir,
+			Params:       "interpolateParams=true",
 			ScanInterval: *scanInterval,
 		},
 	}
@@ -177,7 +196,12 @@ func loadConfigFile(path string) (*hcdc.Config, error) {
 // applyFlagDefaults 用命令行参数补齐 YAML 配置中的零值字段。
 // 注意：Duration / ScanInterval 等 time.Duration 字段在 YAML 中只能写整数纳秒（yaml 库无法
 // 解析 "5s" 字符串），通常省略改由 -duration / -scan-interval 参数控制。
-func applyFlagDefaults(cfg *hcdc.Config) {
+func applyFlagDefaults(cfg *hcdc.Config) error {
+	dir, err := cfg.ResolveLogDir(*logDir)
+	if err != nil {
+		return err
+	}
+	cfg.LogDir = dir
 	if cfg.Doris == nil {
 		cfg.Doris = &doris.Config{}
 	}
@@ -193,9 +217,6 @@ func applyFlagDefaults(cfg *hcdc.Config) {
 	}
 	if d.LoadURL == "" {
 		d.LoadURL = *dorisLoad
-	}
-	if d.LogDir == "" {
-		d.LogDir = *logDir
 	}
 	if d.ScanInterval == 0 {
 		d.ScanInterval = *scanInterval
@@ -217,9 +238,6 @@ func applyFlagDefaults(cfg *hcdc.Config) {
 		if c.Flavor == "" {
 			c.Flavor = *flavor
 		}
-		if c.LogDir == "" {
-			c.LogDir = *logDir
-		}
 		if c.InstanceId == 0 {
 			c.InstanceId = canal.InstanceId(*instanceID)
 		}
@@ -230,6 +248,7 @@ func applyFlagDefaults(cfg *hcdc.Config) {
 			c.IncludeSchemas = splitSchemas(*schemas)
 		}
 	}
+	return nil
 }
 
 func splitSchemas(s string) []string {

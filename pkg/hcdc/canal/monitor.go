@@ -1,7 +1,6 @@
 package canal
 
 import (
-	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -56,7 +55,7 @@ type instanceMetrics struct {
 	pendingBytes   atomic.Int64 // 待消费日志字节数（最近一次扫描）
 	oldestFileNano atomic.Int64 // 最老待消费文件的落盘时间戳（文件名 UnixNano，0 表示无积压）
 
-	// 最后活跃时间（Unix 秒，任一埋点均刷新）：用于区分实例死亡与空闲。
+	// 最后一次采集或消费活动的时间（Unix 秒）。
 	lastActive atomic.Int64
 }
 
@@ -71,6 +70,9 @@ func NewMonitor() *Monitor {
 // Register 登记源实例；首个登记的实例即默认监控对象（Snapshot 返回它的指标）。
 // 未显式登记时，首次埋点的实例自动成为默认对象。
 func (m *Monitor) Register(id InstanceId) {
+	if m == nil {
+		return
+	}
 	m.ensure(id)
 	if m.firstSet.CompareAndSwap(false, true) {
 		m.firstId.Store(int64(id))
@@ -117,7 +119,7 @@ func (m *Monitor) ensure(id InstanceId) *instanceMetrics {
 	return im
 }
 
-// touch 刷新实例最后活跃时间（任一埋点均视为活跃信号）。
+// touch 刷新实例最后活跃时间。
 func (m *Monitor) touch(im *instanceMetrics) {
 	im.lastActive.Store(time.Now().Unix())
 }
@@ -207,7 +209,6 @@ func (m *Monitor) Backlog(id InstanceId, files, bytes int64, oldestUnixNano int6
 	im.pendingFiles.Store(files)
 	im.pendingBytes.Store(bytes)
 	im.oldestFileNano.Store(oldestUnixNano)
-	m.touch(im)
 }
 
 // ScanError 记录一次日志文件扫描/解析失败。
@@ -306,7 +307,7 @@ type Snapshot struct {
 	PendingBytes   int64 `json:"pendingBytes"`   // 待消费日志字节数（最近一次扫描）
 	PendingSeconds int64 `json:"pendingSeconds"` // 消费滞后秒数（最老待消费文件落盘时间 vs 当前，0 表示无积压）
 
-	LastActiveSeconds int64 `json:"lastActiveSeconds"` // 距离最后活跃的秒数（任一埋点均刷新）
+	LastActiveSeconds int64 `json:"lastActiveSeconds"` // 距离最后活跃的秒数，-1 表示尚无活动
 }
 
 // Snapshot 返回第一个登记的源实例（默认监控对象）的快照；无实例时返回零值。
@@ -342,7 +343,11 @@ func (m *Monitor) SnapshotOf(id InstanceId) Snapshot {
 		return Snapshot{}
 	}
 
-	now := time.Now()
+	snapshot, _ := m.snapshot(id, im, time.Now())
+	return snapshot
+}
+
+func (m *Monitor) snapshot(id InstanceId, im *instanceMetrics, now time.Time) (Snapshot, int64) {
 	uploadTotal := im.UploadTotalMs.Load()
 	uploadCount := im.UploadFiles.Load()
 	lastActive := im.lastActive.Load()
@@ -368,6 +373,7 @@ func (m *Monitor) SnapshotOf(id InstanceId) Snapshot {
 		ScanErrors:              im.ScanErrors.Load(),
 		PendingFiles:            im.pendingFiles.Load(),
 		PendingBytes:            im.pendingBytes.Load(),
+		LastActiveSeconds:       -1,
 	}
 	if uploadCount > 0 {
 		s.UploadAvgMs = uploadTotal / uploadCount
@@ -378,45 +384,43 @@ func (m *Monitor) SnapshotOf(id InstanceId) Snapshot {
 		}
 	}
 	if lastActive > 0 {
-		s.LastActiveSeconds = now.Unix() - lastActive
+		s.LastActiveSeconds = max(0, now.Unix()-lastActive)
 	}
-	return s
+	return s, uploadTotal
 }
 
-// SnapshotTotal 返回全部实例的 Doris 侧汇总快照（上传/积压指标求和，耗时与
-// 积压时长取最大，活跃时间取最近），供监控面板 Doris 模块展示。
+// SnapshotTotal 返回全部实例的 Doris 侧汇总快照。上传平均耗时按文件计算，
+// 最大耗时与积压时长取最大，活跃时间取最近。
 func (m *Monitor) SnapshotTotal() Snapshot {
+	if m == nil {
+		return Snapshot{}
+	}
 	now := time.Now()
-	total := Snapshot{}
-	var uploadTotalMs, uploadFiles int64
-	var lastActive int64 = math.MaxInt64
-	for _, snap := range m.SnapshotAll() {
+	total := Snapshot{
+		UptimeSeconds:     int64(now.Sub(m.startedAt).Seconds()),
+		LastActiveSeconds: -1,
+	}
+	var uploadTotalMs int64
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id, im := range m.instances {
+		snap, uploadMs := m.snapshot(id, im, now)
 		total.UploadRows += snap.UploadRows
 		total.UploadBytes += snap.UploadBytes
 		total.UploadFiles += snap.UploadFiles
 		total.UploadErrors += snap.UploadErrors
-		uploadTotalMs += snap.UploadAvgMs * snap.UploadFiles
-		uploadFiles += snap.UploadFiles
-		if snap.UploadMaxMs > total.UploadMaxMs {
-			total.UploadMaxMs = snap.UploadMaxMs
-		}
+		total.ScanErrors += snap.ScanErrors
+		uploadTotalMs += uploadMs
+		total.UploadMaxMs = max(total.UploadMaxMs, snap.UploadMaxMs)
 		total.PendingFiles += snap.PendingFiles
 		total.PendingBytes += snap.PendingBytes
-		if snap.PendingSeconds > total.PendingSeconds {
-			total.PendingSeconds = snap.PendingSeconds
-		}
-		if snap.LastActiveSeconds > 0 && snap.LastActiveSeconds < lastActive {
-			lastActive = snap.LastActiveSeconds
+		total.PendingSeconds = max(total.PendingSeconds, snap.PendingSeconds)
+		if snap.LastActiveSeconds >= 0 && (total.LastActiveSeconds < 0 || snap.LastActiveSeconds < total.LastActiveSeconds) {
+			total.LastActiveSeconds = snap.LastActiveSeconds
 		}
 	}
-	if uploadFiles > 0 {
-		total.UploadAvgMs = uploadTotalMs / uploadFiles
-	}
-	if lastActive != math.MaxInt64 {
-		total.LastActiveSeconds = lastActive
-	}
-	if m != nil {
-		total.UptimeSeconds = int64(now.Sub(m.startedAt).Seconds())
+	if total.UploadFiles > 0 {
+		total.UploadAvgMs = uploadTotalMs / total.UploadFiles
 	}
 	return total
 }

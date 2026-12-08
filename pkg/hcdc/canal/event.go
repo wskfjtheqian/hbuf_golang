@@ -1,9 +1,11 @@
 package canal
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 
 func NewLogEvent(logDir string, duration time.Duration, batchSize uint32, instanceId InstanceId) *LogEvent {
 	// 启动时清理上次异常退出残留的 .temp（写入未完成未改名的文件）。
-	cleanTempFiles(logDir)
+	cleanTempFiles(logDir, instanceId)
 
 	return &LogEvent{
 		logFile:    &ddl.File{Rows: make([]ddl.Row, 0)},
@@ -258,24 +260,34 @@ func (h *LogEvent) markRotate() {
 	}
 }
 
-// cleanTempFiles 清理 LogDir 下残留的 .temp 文件：flush 先写 .temp 再原子改名
-// 为 .log，异常退出会残留未改名的 .temp。消费端只识别 .log 不会消费它们，
-// 但会一直占用磁盘，故启动时清理。
-func cleanTempFiles(logDir string) {
+// cleanTempFiles 清理该实例上次退出时未改名的日志文件。
+func cleanTempFiles(logDir string, instanceId InstanceId) {
 	if logDir == "" {
 		return
 	}
-	paths, err := filepath.Glob(filepath.Join(logDir, "*.temp"))
+	entries, err := os.ReadDir(logDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
 	if err != nil {
 		hlog.Error(hlog.NewContext(), "clean temp files: %v", err)
 		return
 	}
-	for _, path := range paths {
+	suffix := "_" + strconv.FormatInt(int64(instanceId), 10) + ".temp"
+	for _, entry := range entries {
+		timestamp, ok := strings.CutSuffix(entry.Name(), suffix)
+		if !ok || !entry.Type().IsRegular() {
+			continue
+		}
+		if _, err := strconv.ParseInt(timestamp, 10, 64); err != nil {
+			continue
+		}
+		path := filepath.Join(logDir, entry.Name())
 		if err := os.Remove(path); err != nil {
 			hlog.Error(hlog.NewContext(), "clean temp file %s: %v", path, err)
 			continue
 		}
-		hlog.Info(hlog.NewContext(), "cleaned stale temp file %s", filepath.Base(path))
+		hlog.Info(hlog.NewContext(), "cleaned stale temp file %s", entry.Name())
 	}
 }
 

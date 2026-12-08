@@ -185,6 +185,9 @@ func (d *Doris) ReadLogPosition(ctx context.Context, instanceId canal.InstanceId
 		}
 		defer rows.Close()
 		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return "", herror.Wrap(err)
+			}
 			return "", nil
 		}
 

@@ -148,24 +148,26 @@ func (c *Canal) SetConfig(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	c.checkBinlogRowMetadata(ctx)
+	monitor := c.monitor
+	monitor.Register(cfg.InstanceId)
 	c.eventHandler.Run()
 
 	go func() {
-		err = func() error {
-			ctx1 := hlog.NewContext()
-			err = c.Dump(ctx1)
+		ctx1 := hlog.NewContext()
+		err := func() error {
+			if err := c.Dump(ctx1); err != nil {
+				return err
+			}
+			syncer, err := c.prepareSyncer(cfg)
 			if err != nil {
 				return err
 			}
-			c.syncer, err = c.prepareSyncer(cfg)
-			if err != nil {
-				return err
-			}
+			c.syncer = syncer
 
 			return c.run(ctx1)
 		}()
-		if err != nil {
-			return
+		if err != nil && !stderrors.Is(err, context.Canceled) {
+			monitor.CaptureError(cfg.InstanceId)
 		}
 	}()
 

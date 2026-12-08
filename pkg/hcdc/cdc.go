@@ -2,7 +2,10 @@ package hcdc
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -12,8 +15,55 @@ import (
 )
 
 type Config struct {
+	LogDir string         `yaml:"LogDir"`
 	Canals []canal.Config `yaml:"Canals"`
 	Doris  *doris.Config  `yaml:"Doris"`
+}
+
+// ResolveLogDir 返回所有 Canal 和 Doris 共用的日志目录。
+// 旧配置可以继续使用子项的 LogDir，前提是所填目录一致。
+func (c *Config) ResolveLogDir(fallback string) (string, error) {
+	if c.LogDir != "" {
+		return c.LogDir, nil
+	}
+
+	var dir string
+	if c.Doris != nil && strings.TrimSpace(c.Doris.LogDir) != "" {
+		abs, err := filepath.Abs(c.Doris.LogDir)
+		if err != nil {
+			return "", err
+		}
+		dir = abs
+	}
+	for _, source := range c.Canals {
+		if strings.TrimSpace(source.LogDir) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(source.LogDir)
+		if err != nil {
+			return "", err
+		}
+		if dir == "" {
+			dir = abs
+		} else if dir != abs {
+			return "", fmt.Errorf("日志目录冲突（%q 与实例 %d 的 %q），请设置顶层 LogDir", dir, source.InstanceId, source.LogDir)
+		}
+	}
+	if dir == "" {
+		dir = fallback
+	}
+	return dir, nil
+}
+
+func (c *Config) validateInstanceIDs() error {
+	ids := make(map[canal.InstanceId]struct{}, len(c.Canals))
+	for _, source := range c.Canals {
+		if _, exists := ids[source.InstanceId]; exists {
+			return fmt.Errorf("重复的源实例 ID %d", source.InstanceId)
+		}
+		ids[source.InstanceId] = struct{}{}
+	}
+	return nil
 }
 
 func (c *Config) Validate(ctx context.Context) bool {
@@ -25,7 +75,18 @@ func (c *Config) Validate(ctx context.Context) bool {
 		hlog.Error(ctx, "config doris is nil")
 		return false
 	}
-	if !c.Doris.Validate(ctx) {
+	if err := c.validateInstanceIDs(); err != nil {
+		hlog.Error(ctx, "%v", err)
+		return false
+	}
+	dir, err := c.ResolveLogDir("")
+	if err != nil {
+		hlog.Error(ctx, "%v", err)
+		return false
+	}
+	dorisConfig := *c.Doris
+	dorisConfig.LogDir = dir
+	if !dorisConfig.Validate(ctx) {
 		return false
 	}
 	for i := range c.Canals {
@@ -43,7 +104,7 @@ func (c *Config) Equal(other *Config) bool {
 	if c == nil || other == nil {
 		return false
 	}
-	if len(c.Canals) != len(other.Canals) {
+	if c.LogDir != other.LogDir || len(c.Canals) != len(other.Canals) {
 		return false
 	}
 	for i := range c.Canals {
@@ -78,15 +139,35 @@ func NewEngine(ctx context.Context) *Engine {
 
 // SetConfig 配置同步引擎：源端 canal 装配与启动由 Start 完成，
 func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
+	if cfg == nil || cfg.Doris == nil {
+		return fmt.Errorf("缺少 Doris 配置")
+	}
+	if err := cfg.validateInstanceIDs(); err != nil {
+		return err
+	}
+	logDir, err := cfg.ResolveLogDir("")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(logDir) == "" {
+		return fmt.Errorf("LogDir 不能为空")
+	}
+	logDir, err = filepath.Abs(logDir)
+	if err != nil {
+		return err
+	}
+	dorisConfig := *cfg.Doris
+	dorisConfig.LogDir = logDir
+
 	e.monitor = canal.NewMonitor()
 
 	e.doris.SetMonitor(e.monitor)
-	err := e.doris.SetConfig(ctx, cfg.Doris)
-	if err != nil {
+	if err := e.doris.SetConfig(ctx, &dorisConfig); err != nil {
 		return err
 	}
 
 	for _, item := range cfg.Canals {
+		item.LogDir = logDir
 		c := canal.NewCanal(ctx)
 		c.SetMonitor(e.monitor)
 
@@ -173,14 +254,11 @@ func (e *Engine) GetPosition(ctx context.Context, instanceId canal.InstanceId) (
 		return info, nil
 	}
 	persisted, err := e.doris.ReadLogPosition(ctx, instanceId)
-	if err != nil {
-		return info, err
-	}
 	info.PersistedGtid = persisted
 	if c := e.Canal(instanceId); c != nil {
 		info.SyncedGtid = c.SyncedGTIDSet().String()
 	}
-	return info, nil
+	return info, err
 }
 
 // SnapshotOverview 建表快照统计总览。

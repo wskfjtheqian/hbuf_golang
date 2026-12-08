@@ -82,10 +82,15 @@ func (c *Canal) runSyncBinlog(ctx context.Context) error {
 }
 
 func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {
+	timestamp := ev.Header.Timestamp
+	// 虚拟轮转等事件没有事件时间，延用最近一次有效的延迟。
+	if timestamp == 0 {
+		return
+	}
 	var newDelay uint32
 	now := uint32(utils.Now().Unix())
-	if now >= ev.Header.Timestamp {
-		newDelay = now - ev.Header.Timestamp
+	if now >= timestamp {
+		newDelay = now - timestamp
 	}
 	c.delay.Store(newDelay)
 	// 埋采集滞后指标（源库位点时间 vs 当前，最近值），供监控端判断同步健康度。

@@ -32,9 +32,10 @@ HCDC 是一个 MySQL/MariaDB 到 Doris 的 CDC（Change Data Capture）数据同
 
 ### 1. 启动本地测试环境
 
+在仓库根目录启动本仓库提供的 MariaDB 和 Doris。
+
 ```bash
-cd pkg/hcdc
-docker compose up -d
+docker compose -f pkg/hcdc/docker-compose.yml up -d mariadb doris-all
 ```
 
 | 服务 | 端口映射 | 说明 |
@@ -48,16 +49,17 @@ docker compose up -d
 
 ### 2. 启动同步
 
+使用上一步启动的本地测试环境时，显式传入该 Compose 的端口。
+
 ```bash
-cd pkg/hcdc/cmd
-GOTOOLCHAIN=go1.27.0 go run . \
+go run ./pkg/hcdc/cmd \
   -config '' \
-  -mysql 127.0.0.1:3316 -mysql-user root -mysql-pass 123456 \
-  -doris 127.0.0.1:9130 -doris-user root -doris-load http://127.0.0.1:8140/ \
+  -mysql 127.0.0.1:3406 -mysql-user root -mysql-pass 123456 \
+  -doris 127.0.0.1:9430 -doris-user root -doris-load http://127.0.0.1:8440/ \
   -log-dir ./logs -schemas '^game$' -instance-id 1 -server-id 61100
 ```
 
-或使用 YAML 配置（[config.yaml](cmd/config.yaml)），显式指定 `-config config.yaml` 加载；默认路径存在时自动加载，`-config ''` 禁用并回退纯命令行参数。
+命令行默认值和[示例 YAML](cmd/config.yaml)对应 `game_dev` 环境。运行 `go run ./pkg/hcdc/cmd -config pkg/hcdc/cmd/config.yaml` 可从仓库根目录加载示例。当前工作目录下存在 `config.yaml` 时会自动加载，`-config ''` 可禁用自动加载。
 
 ### 3. 验证同步
 
@@ -80,10 +82,10 @@ SELECT * FROM cdc_record.log_position;
 |---|---|---|
 | `-mysql` | 127.0.0.1:3316 | 源库地址 host:port |
 | `-mysql-user` / `-mysql-pass` | root / 123456 | 源库账号密码 |
-| `-doris` | 127.0.0.1:9430 | Doris FE 地址（MySQL 协议） |
+| `-doris` | 127.0.0.1:9130 | Doris FE 地址（MySQL 协议） |
 | `-doris-user` / `-doris-pass` | root / 空 | Doris 账号密码 |
-| `-doris-load` | http://127.0.0.1:8440/ | Stream Load 上传地址 |
-| `-log-dir` | ./logs | 本地日志缓冲目录（canal 写入 / Doris 消费共用） |
+| `-doris-load` | http://127.0.0.1:8140/ | Stream Load 上传地址 |
+| `-log-dir` | `CDC_LOG_DIR` 或 `./logs` | YAML 未指定日志目录时使用的共用目录 |
 | `-schemas` | 正则列表 | 同步的库（逗号分隔正则） |
 | `-instance-id` | 1 | 源实例 ID（日志文件名与位点归属，多源实例须唯一） |
 | `-server-id` | 61100 | binlog 订阅 server-id（同源实例内唯一） |
@@ -91,11 +93,14 @@ SELECT * FROM cdc_record.log_position;
 | `-duration` | 5s | 日志切隔时间间隔（最小值 2s） |
 | `-scan-interval` | 1s | 日志目录扫描间隔（最小值 1s） |
 | `-report` | 10s | 指标打印间隔 |
+| `-monitor-addr` | 127.0.0.1:8080 | 监控 HTTP 监听地址，可通过 `CDC_MONITOR_ADDR` 设置，传入 `-monitor-addr ''` 可关闭 |
 | `-config` | ./config.yaml | YAML 配置文件路径（`''` 禁用） |
 
 ### YAML 配置（[config.yaml](cmd/config.yaml)）
 
 ```yaml
+LogDir: ./logs
+
 Canals:
   - Host: 127.0.0.1:3316
     User: root
@@ -107,23 +112,26 @@ Canals:
     IncludeTables: []          # 同步的表（正则列表，空表示库内全部表）
     ExcludeTables: []
     InstanceId: 1
-    LogDir: ./logs
     BatchSize: 10000           # dump 全量每批行数（默认 10000，上限 100000）
 
 Doris:
-  Host: 127.0.0.1:9430
+  Host: 127.0.0.1:9130
   Username: root
   Password: ""
   Schema: ""
-  LoadURL: http://127.0.0.1:8440/
-  LogDir: ./logs
+  LoadURL: http://127.0.0.1:8140/
   SchemaPrefix: ""             # 目标库名前缀（源库名拼接后作为 Doris 目标库名）
   MaxBadConnRetries: 3         # ErrBadConn 重试次数
+  Params: "interpolateParams=true"
 ```
+
+顶层 `LogDir` 供所有 Canal 写入和 Doris 消费。旧配置可继续使用子项的 `LogDir`，所有已填写的目录需一致。相对路径以进程的工作目录为准。
 
 > `Duration` / `ScanInterval` 等 `time.Duration` 字段在 YAML 中只能写整数纳秒，通常省略改由 `-duration` / `-scan-interval` 参数控制。
 
 ## 监控指标
+
+启动 HCDC 后打开 `http://127.0.0.1:8080/` 查看 Doris 上传和积压汇总、各源实例的采集与复制延迟、持久化与内存 GTID 位点，以及按库统计的建表快照。页面可选择实例和刷新间隔，也可以手动刷新。页面和只读 JSON 接口 `GET /api/monitor?instanceId=1` 由同一个进程提供。省略实例 ID 时使用 ID 最小的已配置实例。
 
 `-report` 周期打印：
 
