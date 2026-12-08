@@ -50,7 +50,7 @@ func (c *Config) ResolveLogDir(fallback string) (string, error) {
 		if dir == "" {
 			dir = abs
 		} else if dir != abs {
-			return "", fmt.Errorf("日志目录冲突（%q 与实例 %d 的 %q），请设置顶层 LogDir", dir, source.InstanceId, source.LogDir)
+			return "", fmt.Errorf("conflicting log directories (%q and %q for instance %d); set the top-level LogDir", dir, source.LogDir, source.InstanceId)
 		}
 	}
 	if dir == "" {
@@ -72,7 +72,7 @@ func (c *Config) ResolveLogInterval(fallback time.Duration) (time.Duration, erro
 				continue
 			}
 			if interval != 0 && interval != source.Duration {
-				return 0, fmt.Errorf("日志间隔冲突（%s 与实例 %d 的 %s），请设置顶层 LogInterval", interval, source.InstanceId, source.Duration)
+				return 0, fmt.Errorf("conflicting log intervals (%s and %s for instance %d); set the top-level LogInterval", interval, source.Duration, source.InstanceId)
 			}
 			interval = source.Duration
 		}
@@ -84,7 +84,7 @@ func (c *Config) ResolveLogInterval(fallback time.Duration) (time.Duration, erro
 		interval = DefaultLogInterval
 	}
 	if interval < time.Second {
-		return 0, fmt.Errorf("LogInterval 必须至少为 1s，当前为 %s", interval)
+		return 0, fmt.Errorf("LogInterval must be at least 1s (got %s)", interval)
 	}
 	return interval, nil
 }
@@ -93,7 +93,7 @@ func (c *Config) validateInstanceIDs() error {
 	ids := make(map[canal.InstanceId]struct{}, len(c.Canals))
 	for _, source := range c.Canals {
 		if _, exists := ids[source.InstanceId]; exists {
-			return fmt.Errorf("重复的源实例 ID %d", source.InstanceId)
+			return fmt.Errorf("duplicate source instance ID %d", source.InstanceId)
 		}
 		ids[source.InstanceId] = struct{}{}
 	}
@@ -181,7 +181,7 @@ func NewEngine(ctx context.Context) *Engine {
 // SetConfig 配置同步引擎：源端 canal 装配与启动由 Start 完成，
 func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
 	if cfg == nil || cfg.Doris == nil {
-		return fmt.Errorf("缺少 Doris 配置")
+		return fmt.Errorf("missing Doris configuration")
 	}
 	if err := cfg.validateInstanceIDs(); err != nil {
 		return err
@@ -191,7 +191,7 @@ func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	if strings.TrimSpace(logDir) == "" {
-		return fmt.Errorf("LogDir 不能为空")
+		return fmt.Errorf("LogDir cannot be empty")
 	}
 	logDir, err = filepath.Abs(logDir)
 	if err != nil {

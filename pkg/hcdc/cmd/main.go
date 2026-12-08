@@ -23,22 +23,22 @@ import (
 )
 
 var (
-	mysqlHost   = flag.String("mysql", envOr("CDC_MYSQL_HOST", "127.0.0.1:3316"), "MySQL/MariaDB 源地址 host:port")
-	mysqlUser   = flag.String("mysql-user", envOr("CDC_MYSQL_USER", "root"), "源库用户名")
-	mysqlPass   = flag.String("mysql-pass", envOr("CDC_MYSQL_PASS", "123456"), "源库密码")
-	dorisHost   = flag.String("doris", envOr("CDC_DORIS_HOST", "127.0.0.1:9130"), "Doris FE 地址 host:port")
-	dorisUser   = flag.String("doris-user", envOr("CDC_DORIS_USER", "root"), "Doris 用户名")
-	dorisPass   = flag.String("doris-pass", envOr("CDC_DORIS_PASS", ""), "Doris 密码")
-	dorisLoad   = flag.String("doris-load", envOr("CDC_DORIS_LOAD_URL", "http://127.0.0.1:8140/"), "Doris Stream Load 地址")
-	logDir      = flag.String("log-dir", envOr("CDC_LOG_DIR", "./logs"), "本地日志缓冲目录（canal 写入 / Doris 消费共用）")
-	schemas     = flag.String("schemas", envOr("CDC_SCHEMAS", "^game$,^game_in$,^game_usa$"), "源库名正则列表（逗号分隔）")
-	instanceID  = flag.Int64("instance-id", 1, "源实例 ID（日志文件名与位点归属）")
-	serverID    = flag.Uint("server-id", 61100, "binlog 订阅 server-id（同源实例内唯一）")
-	flavor      = flag.String("flavor", gomysql.MariaDBFlavor, "源库 flavor：mariadb / mysql")
-	logInterval = flag.Duration("log-interval", hcdc.DefaultLogInterval, "Canal 日志切隔和 Doris 扫描的共用间隔（最小值 1s）")
-	reportEvery = flag.Duration("report", 10*time.Second, "指标打印间隔")
-	monitorAddr = flag.String("monitor-addr", envOr("CDC_MONITOR_ADDR", "127.0.0.1:8280"), "监控 HTTP 监听地址，空字符串关闭")
-	configPath  = flag.String("config", defaultConfigPath(), "YAML 配置文件路径（默认 ./config.yaml，存在则自动加载；显式指定或 CDC_CONFIG 环境变量指定时文件必须存在）")
+	mysqlHost   = flag.String("mysql", envOr("CDC_MYSQL_HOST", "127.0.0.1:3316"), "MySQL/MariaDB source address (host:port)")
+	mysqlUser   = flag.String("mysql-user", envOr("CDC_MYSQL_USER", "root"), "Source database username")
+	mysqlPass   = flag.String("mysql-pass", envOr("CDC_MYSQL_PASS", "123456"), "Source database password")
+	dorisHost   = flag.String("doris", envOr("CDC_DORIS_HOST", "127.0.0.1:9130"), "Doris FE address (host:port)")
+	dorisUser   = flag.String("doris-user", envOr("CDC_DORIS_USER", "root"), "Doris username")
+	dorisPass   = flag.String("doris-pass", envOr("CDC_DORIS_PASS", ""), "Doris password")
+	dorisLoad   = flag.String("doris-load", envOr("CDC_DORIS_LOAD_URL", "http://127.0.0.1:8140/"), "Doris Stream Load URL")
+	logDir      = flag.String("log-dir", envOr("CDC_LOG_DIR", "./logs"), "Local log directory shared by Canal and Doris")
+	schemas     = flag.String("schemas", envOr("CDC_SCHEMAS", "^game$,^game_in$,^game_usa$"), "Comma-separated regular expressions for source schemas")
+	instanceID  = flag.Int64("instance-id", 1, "Source instance ID used in log filenames and checkpoints")
+	serverID    = flag.Uint("server-id", 61100, "Binlog server ID, unique among subscribers to the same source")
+	flavor      = flag.String("flavor", gomysql.MariaDBFlavor, "Source database flavor (mariadb or mysql)")
+	logInterval = flag.Duration("log-interval", hcdc.DefaultLogInterval, "Shared interval for Canal log rotation and Doris scans (minimum 1s)")
+	reportEvery = flag.Duration("report", 10*time.Second, "Metrics reporting interval")
+	monitorAddr = flag.String("monitor-addr", envOr("CDC_MONITOR_ADDR", "127.0.0.1:8080"), "Monitoring HTTP listen address (empty to disable)")
+	configPath  = flag.String("config", defaultConfigPath(), "YAML configuration path (loads ./config.yaml if present; paths specified by -config or CDC_CONFIG must exist)")
 )
 
 func envOr(key, def string) string {
@@ -59,56 +59,56 @@ func main() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sig
-		hlog.Warn(ctx, "收到退出信号，停止同步")
+		hlog.Warn(ctx, "Shutdown signal received. Stopping replication")
 		cancel()
 	}()
 
 	cfg := buildFlagConfig()
 	// 加载 YAML 配置：-config '' 显式禁用；默认路径存在则自动加载；
 	// -config / CDC_CONFIG 显式指定路径时文件必须存在；否则回退纯命令行参数。
-	configSource := "命令行参数"
+	configSource := "command-line arguments"
 	explicit := configFlagSet() || os.Getenv("CDC_CONFIG") != ""
 	if *configPath != "" {
 		if _, err := os.Stat(*configPath); err == nil || explicit {
 			fileCfg, err := loadConfigFile(*configPath)
 			if err != nil {
-				hlog.Error(ctx, "加载配置文件失败: %v", err)
+				hlog.Error(ctx, "Failed to load configuration: %v", err)
 				os.Exit(1)
 			}
 			cfg = fileCfg
 			if err := applyFlagDefaults(cfg); err != nil {
-				hlog.Error(ctx, "配置校验失败: %v", err)
+				hlog.Error(ctx, "Configuration validation failed: %v", err)
 				os.Exit(1)
 			}
 			configSource = "yaml:" + *configPath
-			hlog.Info(ctx, "已加载 YAML 配置: %s", *configPath)
+			hlog.Info(ctx, "Loaded YAML configuration: %s", *configPath)
 		}
 	}
 	if !cfg.Validate(ctx) {
-		hlog.Error(ctx, "配置校验失败")
+		hlog.Error(ctx, "Configuration validation failed")
 		os.Exit(1)
 	}
 	if len(cfg.Canals) == 0 {
-		hlog.Error(ctx, "配置校验失败: 至少需要配置一个 canal 源实例")
+		hlog.Error(ctx, "Configuration requires at least one Canal source")
 		os.Exit(1)
 	}
 
 	id := cfg.Canals[0].InstanceId
-	hlog.Info(ctx, "=== hcdc 同步启动 === config=%s canals=%d doris=%s", configSource, len(cfg.Canals), cfg.Doris.Host)
+	hlog.Info(ctx, "=== hcdc starting replication === config=%s canals=%d doris=%s", configSource, len(cfg.Canals), cfg.Doris.Host)
 
 	var monitorListener net.Listener
 	if *monitorAddr != "" {
 		var err error
 		monitorListener, err = net.Listen("tcp", *monitorAddr)
 		if err != nil {
-			hlog.Error(ctx, "监控服务监听失败: %v", err)
+			hlog.Error(ctx, "Failed to bind the monitoring server: %v", err)
 			os.Exit(1)
 		}
 	}
 
 	e := hcdc.NewEngine(ctx)
 	if err := e.SetConfig(ctx, cfg); err != nil {
-		hlog.Error(ctx, "Engine 启动失败: %v", err)
+		hlog.Error(ctx, "Failed to start the replication engine: %v", err)
 		os.Exit(1)
 	}
 	if monitorListener != nil {
@@ -121,7 +121,7 @@ func main() {
 	for {
 		select {
 		case <-ctx.Done():
-			hlog.Info(ctx, "同步结束（收到退出信号）")
+			hlog.Info(ctx, "Stopping replication after shutdown signal")
 			printReport(ctx, e.GetMetrics(id))
 			time.Sleep(3 * time.Second) // 等 canal Run 退出，避免与消费循环竞争日志目录
 			return
@@ -258,9 +258,9 @@ func splitSchemas(s string) []string {
 }
 
 func printReport(ctx context.Context, m canal.Snapshot) {
-	hlog.Info(ctx, "采集: rows=%d bytes=%d errors=%d | 上传: files=%d rows=%d bytes=%d errors=%d avgMs=%d maxMs=%d",
+	hlog.Info(ctx, "Capture: rows=%d bytes=%d errors=%d | Upload: files=%d rows=%d bytes=%d errors=%d avgMs=%d maxMs=%d",
 		m.CaptureRows, m.CaptureBytes, m.CaptureErrors,
 		m.UploadFiles, m.UploadRows, m.UploadBytes, m.UploadErrors, m.UploadAvgMs, m.UploadMaxMs)
-	hlog.Info(ctx, "DDL: count=%d errors=%d create=%d alter=%d drop=%d | 扫描错误=%d | 积压: files=%d bytes=%d | 延迟=%ds",
+	hlog.Info(ctx, "DDL: count=%d errors=%d create=%d alter=%d drop=%d | Scan errors=%d | Backlog: files=%d bytes=%d | Replication lag=%ds",
 		m.DDLCount, m.DDLErrors, m.CreateTable, m.AlterTable, m.DropTable, m.ScanErrors, m.PendingFiles, m.PendingBytes, m.ReplicationDelaySeconds)
 }

@@ -50,10 +50,10 @@ func serveMonitor(ctx context.Context, listener net.Listener, engine *hcdc.Engin
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       time.Minute,
 	}
-	hlog.Info(ctx, "监控服务已启动: http://%s", listener.Addr())
+	hlog.Info(ctx, "Monitoring server listening on http://%s", listener.Addr())
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			hlog.Error(ctx, "监控服务停止: %v", err)
+			hlog.Error(ctx, "Monitoring server stopped: %v", err)
 		}
 	}()
 	return func() {
@@ -61,7 +61,7 @@ func serveMonitor(ctx context.Context, listener net.Listener, engine *hcdc.Engin
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			_ = server.Close()
-			hlog.Warn(ctx, "监控服务关闭: %v", err)
+			hlog.Warn(ctx, "Monitoring server shutdown failed: %v", err)
 		}
 	}
 }

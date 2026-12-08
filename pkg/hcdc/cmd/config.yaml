@@ -1,5 +1,4 @@
 # hcdc 同步配置文件：源 MariaDB -> 本地日志 -> Doris。
-# 默认连接 game_dev 的本地端口。
 LogDir: ./logs                    # 所有 Canal 写入和 Doris 消费共用的日志目录
 LogInterval: 1s                   # Canal 日志切隔和 Doris 扫描的共用间隔（最小值 1s）
 
@@ -16,8 +15,8 @@ Canals:
     ExcludeDBs: [ ]                # 排除的库（正则列表）
     IncludeTables: [ ]             # 同步的表（正则列表，空表示库内全部表）
     ExcludeTables: [ ]             # 排除的表（正则列表）
-    InstanceId: 1                 # 源实例 ID（日志文件名与位点归属）
-    BatchSize: 10000              # dump 全量每批行数（默认 10000，上限 100000）
+    InstanceId: 1                  # 源实例 ID（日志文件名与位点归属）
+    BatchSize: 10000               # dump 全量每批行数（默认 10000，上限 100000）
 
 Doris:
   Host: 127.0.0.1:9130            # Doris FE 地址 host:port

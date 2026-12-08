@@ -136,8 +136,8 @@ Doris:
 `-report` 周期打印：
 
 ```text
-采集: rows=1000000 bytes=110679576 errors=0 | 上传: files=116 rows=1000058 bytes=119682463 errors=0 avgMs=114 maxMs=1333
-DDL: count=1 errors=0 create=1 alter=0 drop=0 | 扫描错误=0 | 积压: files=0 bytes=0 | 延迟=0s
+Capture: rows=1000000 bytes=110679576 errors=0 | Upload: files=116 rows=1000058 bytes=119682463 errors=0 avgMs=114 maxMs=1333
+DDL: count=1 errors=0 create=1 alter=0 drop=0 | Scan errors=0 | Backlog: files=0 bytes=0 | Replication lag=0s
 ```
 
 - **采集**：binlog 行数 / 字节数 / 错误
