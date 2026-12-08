@@ -90,8 +90,7 @@ SELECT * FROM cdc_record.log_position;
 | `-instance-id` | 1 | 源实例 ID（日志文件名与位点归属，多源实例须唯一） |
 | `-server-id` | 61100 | binlog 订阅 server-id（同源实例内唯一） |
 | `-flavor` | mariadb | 源库类型：mariadb / mysql |
-| `-duration` | 5s | 日志切隔时间间隔（最小值 2s） |
-| `-scan-interval` | 1s | 日志目录扫描间隔（最小值 1s） |
+| `-log-interval` | 1s | Canal 日志切隔和 Doris 扫描的共用间隔（最小值 1s） |
 | `-report` | 10s | 指标打印间隔 |
 | `-monitor-addr` | 127.0.0.1:8080 | 监控 HTTP 监听地址，可通过 `CDC_MONITOR_ADDR` 设置，传入 `-monitor-addr ''` 可关闭 |
 | `-config` | ./config.yaml | YAML 配置文件路径（`''` 禁用） |
@@ -100,6 +99,7 @@ SELECT * FROM cdc_record.log_position;
 
 ```yaml
 LogDir: ./logs
+LogInterval: 1s
 
 Canals:
   - Host: 127.0.0.1:3316
@@ -127,7 +127,7 @@ Doris:
 
 顶层 `LogDir` 供所有 Canal 写入和 Doris 消费。旧配置可继续使用子项的 `LogDir`，所有已填写的目录需一致。相对路径以进程的工作目录为准。
 
-> `Duration` / `ScanInterval` 等 `time.Duration` 字段在 YAML 中只能写整数纳秒，通常省略改由 `-duration` / `-scan-interval` 参数控制。
+顶层 `LogInterval` 使用 `1s`、`5s` 等时长。省略时使用命令行参数 `-log-interval` 的值。旧 YAML 若同时填写 `Canals[].Duration` 和 `Doris.ScanInterval`，两者需一致。启动脚本中的 `-duration` 和 `-scan-interval` 统一改为 `-log-interval`。
 
 ## 监控指标
 
@@ -210,7 +210,7 @@ DDL: count=1 errors=0 create=1 alter=0 drop=0 | 扫描错误=0 | 积压: files=0
 ### 瓶颈与提升空间
 
 1. **消费端串行上传是主瓶颈**：`scanLock` 互斥 + 单线程 `flushRows` 串行 Stream Load，129ms/文件的固定开销在小文件多时占比高，多表/多实例并行上传可提升数倍
-2. **2s 文件切隔产生小文件**：调大 `-duration`（如 10s）或 `BatchSize` 减少文件数，吞吐立升
+2. **2s 文件切隔产生小文件**：增大 `LogInterval`（如 10s）会减少切隔频率，同时降低 Doris 的扫描频率。
 3. **环境限制**：本地 Docker 单 FE + 单 BE（内存 12G 限额），生产 Doris 多 BE 时上传瓶颈后移，吞吐通常更高
 4. **采集端无压力**：25 万行/秒洪峰下采集无积压无错，瓶颈不在 canal
 

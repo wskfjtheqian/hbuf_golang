@@ -113,11 +113,49 @@
     th, td { padding: 8px; border-bottom: 1px solid var(--line); font-size: 13px; }
     th { color: var(--muted); font-weight: 500; }
     th:not(:first-child), td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+    .snapshot-label { display: none; }
     .empty { color: var(--muted); text-align: center; padding: 15px 8px; }
     .message { margin-top: 10px; color: var(--warning); font-size: 13px; }
     #refresh-error { margin: 0 0 10px; }
     @media (max-width: 1000px) {
       .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .table-scroll { overflow: visible; }
+      .snapshots table, .snapshots tbody { display: block; min-width: 0; }
+      .snapshots thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
+      .snapshot-row {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 12px;
+        margin-bottom: 8px;
+        padding: 12px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--tile);
+      }
+      .snapshot-row > td {
+        display: block;
+        padding: 0;
+        border: 0;
+        text-align: left;
+        overflow-wrap: anywhere;
+      }
+      .snapshot-row > td:first-child, .snapshot-row > td:last-child { grid-column: 1 / -1; }
+      .snapshot-row > td:first-child { font-size: 14px; font-weight: 650; }
+      .snapshot-label {
+        display: block;
+        margin-bottom: 2px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .snapshot-empty, .snapshots .empty { display: block; }
     }
     @media (max-width: 520px) {
       main { padding-top: 18px; }
@@ -130,25 +168,30 @@
 <body>
   <main>
     <header class="page-header">
-      <h1>HCDC 同步监控</h1>
+      <h1 data-i18n="title">HCDC 同步监控</h1>
       <div class="toolbar">
-        <span class="refresh-time">上次刷新 <time id="updated-at">—</time></span>
-        <label for="interval">刷新间隔</label>
-        <select id="interval">
-          <option value="1000">1 秒</option>
-          <option value="5000" selected>5 秒</option>
-          <option value="10000">10 秒</option>
-          <option value="30000">30 秒</option>
-          <option value="0">手动</option>
+        <label for="language" data-i18n="language">语言</label>
+        <select id="language">
+          <option value="zh-CN" lang="zh-CN">简体中文</option>
+          <option value="en" lang="en">English</option>
         </select>
-        <button id="refresh" type="button">立即刷新</button>
+        <span class="refresh-time"><span data-i18n="lastRefresh">上次刷新</span> <time id="updated-at">—</time></span>
+        <label for="interval" data-i18n="interval">刷新间隔</label>
+        <select id="interval">
+          <option value="1000" data-i18n="oneSecond">1 秒</option>
+          <option value="5000" selected data-i18n="fiveSeconds">5 秒</option>
+          <option value="10000" data-i18n="tenSeconds">10 秒</option>
+          <option value="30000" data-i18n="thirtySeconds">30 秒</option>
+          <option value="0" data-i18n="manual">手动</option>
+        </select>
+        <button id="refresh" type="button" data-i18n="refresh">立即刷新</button>
       </div>
     </header>
     <p id="refresh-error" class="message" role="alert" hidden></p>
 
     <section class="panel" aria-labelledby="doris-heading">
       <header class="panel-header">
-        <h2 id="doris-heading">Doris 模块</h2>
+        <h2 id="doris-heading" data-i18n="doris">Doris 模块</h2>
         <span id="doris-status" class="status">正在加载</span>
       </header>
       <div class="panel-body">
@@ -158,37 +201,37 @@
 
     <section class="panel" aria-labelledby="source-heading">
       <header class="panel-header">
-        <h2 id="source-heading">源实例模块</h2>
+        <h2 id="source-heading" data-i18n="source">源实例模块</h2>
         <div class="toolbar">
           <span id="source-status" class="status">正在加载</span>
-          <label for="instance">源实例</label>
+          <label for="instance" data-i18n="sourceInstance">源实例</label>
           <select id="instance" disabled><option value="">—</option></select>
         </div>
       </header>
       <div class="panel-body">
         <dl id="source-metrics" class="metrics">
           <div class="metric position" id="position-metric">
-            <dt>持久位点</dt><dd id="persisted-gtid">—</dd>
-            <dt>内存位点</dt><dd id="synced-gtid">—</dd>
+            <dt data-i18n="persistedPosition">持久位点</dt><dd id="persisted-gtid">—</dd>
+            <dt data-i18n="memoryPosition">内存位点</dt><dd id="synced-gtid">—</dd>
           </div>
         </dl>
         <p id="position-error" class="message" hidden></p>
         <div class="snapshots">
           <div class="section-heading">
-            <h3 id="snapshot-heading">建表快照</h3>
+            <h3 id="snapshot-heading" data-i18n="snapshots">建表快照</h3>
             <span id="snapshot-total">—</span>
           </div>
           <div class="table-scroll" tabindex="0" role="region" aria-labelledby="snapshot-heading">
-            <table aria-labelledby="snapshot-heading">
-              <thead>
-                <tr>
-                  <th scope="col">库名</th>
-                  <th scope="col">快照表数</th>
-                  <th scope="col">记录数（含历史版本）</th>
-                  <th scope="col">最新快照时间</th>
+            <table role="table" aria-labelledby="snapshot-heading">
+              <thead role="rowgroup">
+                <tr role="row">
+                  <th role="columnheader" scope="col" data-i18n="database">库名</th>
+                  <th role="columnheader" scope="col" data-i18n="snapshotTables">快照表数</th>
+                  <th role="columnheader" scope="col" data-i18n="historicalRecords">记录数（含历史版本）</th>
+                  <th role="columnheader" scope="col" data-i18n="latestSnapshot">最新快照时间</th>
                 </tr>
               </thead>
-              <tbody id="snapshot-rows"></tbody>
+              <tbody id="snapshot-rows" role="rowgroup"></tbody>
             </table>
           </div>
         </div>
@@ -200,13 +243,95 @@
     const interval = byId("interval");
     const instance = byId("instance");
     const refreshButton = byId("refresh");
-    const count = new Intl.NumberFormat("zh-CN");
-    const decimals = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
-    const clock = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const languageSelect = byId("language");
+    const languagePreference = "hcdc.monitor.language";
+    const messages = {
+      title: ["HCDC 同步监控", "HCDC Sync Monitor"],
+      language: ["语言", "Language"],
+      lastRefresh: ["上次刷新", "Last refreshed"],
+      interval: ["刷新间隔", "Refresh interval"],
+      oneSecond: ["1 秒", "1 second"],
+      fiveSeconds: ["5 秒", "5 seconds"],
+      tenSeconds: ["10 秒", "10 seconds"],
+      thirtySeconds: ["30 秒", "30 seconds"],
+      manual: ["手动", "Manual"],
+      refresh: ["立即刷新", "Refresh now"],
+      doris: ["Doris 模块", "Doris"],
+      source: ["源实例模块", "Source replication"],
+      sourceInstance: ["源实例", "Source instance"],
+      instance: ["实例", "Instance"],
+      noInstances: ["无源实例", "No source instances"],
+      persistedPosition: ["持久位点", "Saved GTID"],
+      memoryPosition: ["内存位点", "In-memory GTID"],
+      snapshots: ["建表快照", "Table snapshots"],
+      database: ["库名", "Database"],
+      snapshotTables: ["快照表数", "Tables with snapshots"],
+      historicalRecords: ["记录数（含历史版本）", "Records (all versions)"],
+      latestSnapshot: ["最新快照时间", "Latest snapshot"],
+      uploadRows: ["上传行数", "Rows uploaded"],
+      uploadBytes: ["上传字节", "Data uploaded"],
+      uploadFiles: ["上传文件数", "Files uploaded"],
+      uploadAvgMs: ["上传平均耗时", "Average upload time"],
+      uploadErrors: ["上传错误", "Upload errors"],
+      pendingFiles: ["积压文件", "Pending files"],
+      uptimeSeconds: ["运行时长", "Uptime"],
+      captureRows: ["采集行数", "Rows captured"],
+      captureBytes: ["采集字节", "Data captured"],
+      captureErrors: ["采集错误", "Capture errors"],
+      replicationDelaySeconds: ["复制延迟", "Replication lag"],
+      createTable: ["建表", "Tables created"],
+      alterTable: ["改表", "Tables altered"],
+      dropTable: ["删表", "Tables dropped"],
+      ddlErrors: ["DDL 错误", "DDL errors"],
+      scanErrors: ["扫描错误", "Scan errors"],
+      lastActiveSeconds: ["最后活跃", "Last active"],
+      rows: ["行", ""],
+      files: ["个", ""],
+      occurrences: ["次", ""],
+      milliseconds: ["ms", "ms"],
+      ago: ["前", "ago"],
+      maximum: ["最大", "Max"],
+      record: ["条记录", "record"],
+      records: ["条记录", "records"],
+      loading: ["正在加载", "Loading"],
+      loadingSnapshots: ["正在读取快照", "Loading snapshots"],
+      noSnapshots: ["暂无快照记录", "No snapshot records"],
+      positionUnavailable: ["无法读取 Doris 持久化位点", "Unable to read the saved Doris GTID"],
+      snapshotsUnavailable: ["无法读取建表快照", "Unable to read table snapshots"],
+      partialData: ["部分数据不可用", "Some data is unavailable"],
+      syncErrors: ["已记录同步错误", "Sync errors recorded"],
+      noSyncErrors: ["未记录同步错误", "No sync errors recorded"],
+      waitingForCapture: ["等待采集", "Waiting for capture"],
+      refreshFailed: ["刷新失败", "Refresh failed"],
+      staleData: ["刷新失败，已显示的数据停留在上次成功刷新。", "Refresh failed. Showing the last successful update."],
+      dataUnavailable: ["暂时无法读取监控数据，请稍后重试。", "Unable to load monitoring data. Try again shortly."],
+    };
+    let language = "zh-CN";
+    try {
+      if (localStorage.getItem(languagePreference) === "en") language = "en";
+    } catch {}
+
+    let count, decimals, clock;
+    const t = (key) => messages[key][language === "en" ? 1 : 0];
 
     let refreshTimer;
     let pendingRequest;
-    let dataLoaded = false;
+    let snapshot = null;
+    let awaitingSource = false;
+    let refreshFailed = false;
+
+    function applyLanguage() {
+      document.documentElement.lang = language;
+      document.title = t("title");
+      languageSelect.value = language;
+      count = new Intl.NumberFormat(language);
+      decimals = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
+      clock = new Intl.DateTimeFormat(language, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      for (const element of document.querySelectorAll("[data-i18n]")) {
+        element.textContent = t(element.dataset.i18n);
+      }
+      render();
+    }
 
     function bytes(value) {
       const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -234,11 +359,10 @@
     const formatActivity = (value) => value >= 0 ? duration(value) : "—";
 
     function addMetrics(container, definitions, before = null) {
-      return definitions.map(([key, label, format, unit, secondaryText]) => {
+      return definitions.map(([key, format, unit, secondaryText]) => {
         const tile = document.createElement("div");
         tile.className = "metric";
         const title = document.createElement("dt");
-        title.textContent = label;
         const reading = document.createElement("dd");
         reading.className = "value";
         const value = document.createElement("span");
@@ -251,40 +375,42 @@
         if (secondaryText) tile.append(secondary);
         container.insertBefore(tile, before);
         return (snapshot) => {
+          title.textContent = t(key);
           const number = snapshot?.[key];
           const display = typeof number === "number" ? format(number) : "—";
           value.textContent = display;
-          suffix.textContent = unit && display !== "—" ? " " + unit : "";
+          const suffixText = unit ? t(unit) : "";
+          suffix.textContent = suffixText && display !== "—" ? " " + suffixText : "";
           if (secondaryText) secondary.textContent = snapshot ? secondaryText(snapshot) : "";
         };
       });
     }
 
     const dorisMetrics = addMetrics(byId("doris-metrics"), [
-      ["uploadRows", "上传行数", formatCount, "行"],
-      ["uploadBytes", "上传字节", bytes],
-      ["uploadFiles", "上传文件数", formatCount, "个"],
-      ["uploadAvgMs", "上传平均耗时", formatCount, "ms", (s) => "最大 " + count.format(s.uploadMaxMs) + " ms"],
-      ["uploadErrors", "上传错误", formatCount, "次"],
-      ["pendingFiles", "积压文件", formatCount, "个", (s) => bytes(s.pendingBytes)],
+      ["uploadRows", formatCount, "rows"],
+      ["uploadBytes", bytes],
+      ["uploadFiles", formatCount, "files"],
+      ["uploadAvgMs", formatCount, "milliseconds", (s) => t("maximum") + " " + count.format(s.uploadMaxMs) + " ms"],
+      ["uploadErrors", formatCount, "occurrences"],
+      ["pendingFiles", formatCount, "files", (s) => bytes(s.pendingBytes)],
     ]);
     const sourceMetrics = addMetrics(byId("source-metrics"), [
-      ["uptimeSeconds", "运行时长", duration],
-      ["captureRows", "采集行数", formatCount, "行"],
-      ["captureBytes", "采集字节", bytes],
-      ["captureErrors", "采集错误", formatCount, "次"],
-      ["replicationDelaySeconds", "复制延迟", duration],
-      ["createTable", "建表", formatCount, "次"],
-      ["alterTable", "改表", formatCount, "次"],
-      ["dropTable", "删表", formatCount, "次"],
-      ["ddlErrors", "DDL 错误", formatCount, "次"],
-      ["scanErrors", "扫描错误", formatCount, "次"],
-      ["lastActiveSeconds", "最后活跃", formatActivity, "前"],
+      ["uptimeSeconds", duration],
+      ["captureRows", formatCount, "rows"],
+      ["captureBytes", bytes],
+      ["captureErrors", formatCount, "occurrences"],
+      ["replicationDelaySeconds", duration],
+      ["createTable", formatCount, "occurrences"],
+      ["alterTable", formatCount, "occurrences"],
+      ["dropTable", formatCount, "occurrences"],
+      ["ddlErrors", formatCount, "occurrences"],
+      ["scanErrors", formatCount, "occurrences"],
+      ["lastActiveSeconds", formatActivity, "ago"],
     ], byId("position-metric"));
 
     function showStatus(id, label, state = "") {
       const status = byId(id);
-      status.textContent = label;
+      status.textContent = t(label);
       status.dataset.state = state;
     }
 
@@ -296,10 +422,10 @@
 
     function renderInstances(instances, selectedId) {
       const options = instances.map((entry) => new Option(
-        `实例 ${entry.instanceId}${entry.host ? " · " + entry.host : ""}`,
+        `${t("instance")} ${entry.instanceId}${entry.host ? " · " + entry.host : ""}`,
         String(entry.instanceId)
       ));
-      if (!options.length) options.push(new Option("无源实例", ""));
+      if (!options.length) options.push(new Option(t("noInstances"), ""));
       const optionsChanged = options.length !== instance.length || options.some((option, index) => {
         const existing = instance.options[index];
         return option.value !== existing.value || option.text !== existing.text;
@@ -312,57 +438,97 @@
     function renderSnapshots(snapshots, emptyMessage) {
       const body = byId("snapshot-rows");
       body.replaceChildren();
-      byId("snapshot-total").textContent = snapshots ? `记录 ${count.format(snapshots.total)} 条` : "—";
+      byId("snapshot-total").textContent = snapshots ? `${count.format(snapshots.total)} ${t(snapshots.total === 1 ? "record" : "records")}` : "—";
       for (const row of snapshots?.schemas ?? []) {
         const tr = body.insertRow();
-        for (const value of [row.schemaName, count.format(row.tableCount), count.format(row.rowCount), row.latestAt || "—"]) {
-          tr.insertCell().textContent = value;
+        tr.className = "snapshot-row";
+        tr.setAttribute("role", "row");
+        for (const [value, label] of [
+          [row.schemaName],
+          [count.format(row.tableCount), "snapshotTables"],
+          [count.format(row.rowCount), "historicalRecords"],
+          [row.latestAt || "—", "latestSnapshot"],
+        ]) {
+          const cell = tr.insertCell();
+          cell.setAttribute("role", "cell");
+          if (label) {
+            const name = document.createElement("span");
+            name.className = "snapshot-label";
+            name.setAttribute("aria-hidden", "true");
+            name.textContent = t(label);
+            cell.append(name);
+          }
+          cell.append(value);
         }
       }
       if (!body.rows.length) {
-        const cell = body.insertRow().insertCell();
+        const tr = body.insertRow();
+        tr.className = "snapshot-empty";
+        tr.setAttribute("role", "row");
+        const cell = tr.insertCell();
+        cell.setAttribute("role", "cell");
         cell.colSpan = 4;
         cell.className = "empty";
-        cell.textContent = emptyMessage || "暂无快照记录";
+        cell.textContent = t(emptyMessage || "noSnapshots");
       }
     }
 
     function renderPosition(position, error) {
       byId("persisted-gtid").textContent = position?.persistedGtid || "—";
       byId("synced-gtid").textContent = position?.syncedGtid || "—";
-      showMessage("position-error", error);
+      showMessage("position-error", error ? t("positionUnavailable") : "");
     }
 
-    function render(data) {
-      const instances = data.instances ?? [];
-      const source = instances.length ? data.source : null;
-      renderInstances(instances, data.instanceId ?? source?.instanceId);
-      dorisMetrics.forEach((update) => update(data.doris));
+    function render() {
+      const data = snapshot;
+      const sourceLoading = !data || awaitingSource;
+      const source = !sourceLoading && data.instances?.length ? data.source : null;
+      if (data) {
+        const selectedId = awaitingSource ? instance.value : data.instanceId ?? source?.instanceId;
+        renderInstances(data.instances ?? [], selectedId);
+        const updatedAt = new Date(data.updatedAt);
+        byId("updated-at").dateTime = data.updatedAt;
+        byId("updated-at").textContent = clock.format(updatedAt);
+      }
+      dorisMetrics.forEach((update) => update(data?.doris));
       sourceMetrics.forEach((update) => update(source));
-      renderPosition(data.position, data.positionError);
-      renderSnapshots(data.snapshotsError ? null : data.snapshots, data.snapshotsError);
-
-      if (data.positionError || data.snapshotsError) {
-        showStatus("doris-status", "部分数据不可用", "warning");
-      } else if (data.doris.uploadErrors || data.doris.scanErrors) {
-        showStatus("doris-status", "已记录同步错误", "warning");
-      } else {
-        showStatus("doris-status", "未记录同步错误", "healthy");
+      renderPosition(source ? data.position : null, source && data.positionError);
+      let snapshotMessage;
+      if (sourceLoading) {
+        snapshotMessage = refreshFailed ? "refreshFailed" : "loadingSnapshots";
+      } else if (source && data.snapshotsError) {
+        snapshotMessage = "snapshotsUnavailable";
       }
+      renderSnapshots(source && !data.snapshotsError ? data.snapshots : null, snapshotMessage);
 
-      if (!source) {
-        showStatus("source-status", "无源实例");
-      } else if (source.captureErrors || source.ddlErrors || source.scanErrors) {
-        showStatus("source-status", "已记录同步错误", "warning");
-      } else if (source.lastActiveSeconds < 0) {
-        showStatus("source-status", "等待采集");
-      } else {
-        showStatus("source-status", "未记录同步错误", "healthy");
+      if (refreshFailed) {
+        showStatus("doris-status", "refreshFailed", "warning");
+        showStatus("source-status", "refreshFailed", "warning");
+        showMessage("refresh-error", t(data ? "staleData" : "dataUnavailable"));
+        return;
       }
-      const updatedAt = new Date(data.updatedAt);
-      byId("updated-at").dateTime = data.updatedAt;
-      byId("updated-at").textContent = clock.format(updatedAt);
       showMessage("refresh-error", "");
+      if (!data) {
+        showStatus("doris-status", "loading");
+      } else if (data.positionError || data.snapshotsError) {
+        showStatus("doris-status", "partialData", "warning");
+      } else if (data.doris.uploadErrors || data.doris.scanErrors) {
+        showStatus("doris-status", "syncErrors", "warning");
+      } else {
+        showStatus("doris-status", "noSyncErrors", "healthy");
+      }
+
+      if (sourceLoading) {
+        showStatus("source-status", "loading");
+      } else if (!source) {
+        showStatus("source-status", "noInstances");
+      } else if (source.captureErrors || source.ddlErrors || source.scanErrors) {
+        showStatus("source-status", "syncErrors", "warning");
+      } else if (source.lastActiveSeconds < 0) {
+        showStatus("source-status", "waitingForCapture");
+      } else {
+        showStatus("source-status", "noSyncErrors", "healthy");
+      }
     }
 
     function scheduleRefresh() {
@@ -385,15 +551,14 @@
         if (!response.ok) throw new Error("monitor request failed");
         const data = await response.json();
         if (pendingRequest !== request) return;
-        render(data);
-        dataLoaded = true;
+        snapshot = data;
+        awaitingSource = false;
+        refreshFailed = false;
+        render();
       } catch {
         if (pendingRequest !== request) return;
-        showStatus("doris-status", "刷新失败", "warning");
-        showStatus("source-status", "刷新失败", "warning");
-        showMessage("refresh-error", dataLoaded
-          ? "刷新失败，已显示的数据停留在上次成功刷新。"
-          : "暂时无法读取监控数据，请稍后重试。");
+        refreshFailed = true;
+        render();
       } finally {
         clearTimeout(timeout);
         if (pendingRequest === request) {
@@ -404,16 +569,18 @@
       }
     }
 
-    dorisMetrics.forEach((update) => update(null));
-    sourceMetrics.forEach((update) => update(null));
-    renderSnapshots(null, "正在读取快照");
+    applyLanguage();
+    languageSelect.addEventListener("change", () => {
+      language = languageSelect.value;
+      try { localStorage.setItem(languagePreference, language); } catch {}
+      applyLanguage();
+    });
     refreshButton.addEventListener("click", refresh);
     interval.addEventListener("change", scheduleRefresh);
     instance.addEventListener("change", () => {
-      showStatus("source-status", "正在加载");
-      sourceMetrics.forEach((update) => update(null));
-      renderPosition(null);
-      renderSnapshots(null, "正在读取快照");
+      awaitingSource = true;
+      refreshFailed = false;
+      render();
       refresh();
     });
     refresh();
