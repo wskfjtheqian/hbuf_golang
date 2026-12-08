@@ -38,7 +38,7 @@ var (
 	duration     = flag.Duration("duration", 5*time.Second, "日志切隔时间间隔（最小值 2s）")
 	scanInterval = flag.Duration("scan-interval", time.Second, "日志目录扫描间隔（最小值 1s）")
 	reportEvery  = flag.Duration("report", 10*time.Second, "指标打印间隔")
-	monitorAddr  = flag.String("monitor-addr", envOr("CDC_MONITOR_ADDR", "127.0.0.1:8080"), "监控 HTTP 监听地址，空字符串关闭")
+	monitorAddr  = flag.String("monitor-addr", envOr("CDC_MONITOR_ADDR", "127.0.0.1:8280"), "监控 HTTP 监听地址，空字符串关闭")
 	configPath   = flag.String("config", defaultConfigPath(), "YAML 配置文件路径（默认 ./config.yaml，存在则自动加载；显式指定或 CDC_CONFIG 环境变量指定时文件必须存在）")
 )
 

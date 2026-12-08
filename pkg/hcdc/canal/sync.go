@@ -58,8 +58,6 @@ func (c *Canal) runSyncBinlog(ctx context.Context) error {
 			return herror.Wrap(err)
 		}
 
-		c.updateReplicationDelay(ev)
-
 		switch e := ev.Event.(type) {
 		case *replication.RotateEvent:
 			if ev.Header.Timestamp == 0 {
@@ -81,9 +79,8 @@ func (c *Canal) runSyncBinlog(ctx context.Context) error {
 	}
 }
 
-func (c *Canal) updateReplicationDelay(ev *replication.BinlogEvent) {
-	timestamp := ev.Header.Timestamp
-	// 虚拟轮转等事件没有事件时间，延用最近一次有效的延迟。
+func (c *Canal) updateReplicationDelay(timestamp uint32) {
+	// 没有事件时间时，保留最近一次有效的采样。
 	if timestamp == 0 {
 		return
 	}
@@ -125,6 +122,9 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 		if err := c.handleRowsEvent(ctx, ev); err != nil {
 			hlog.Error(ctx, "handle rows event %v pos %d", err, curPos)
 			return herror.Wrap(err)
+		}
+		if len(e.Rows) > 0 {
+			c.updateReplicationDelay(ev.Header.Timestamp)
 		}
 		return nil
 	case *replication.TransactionPayloadEvent:
@@ -185,6 +185,7 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 				if err = c.onDDL(ev.Header, pos, e, stmt); err != nil {
 					return errors.Trace(err)
 				}
+				c.updateReplicationDelay(ev.Header.Timestamp)
 			}
 		}
 		if savePos && e.GSet != nil {

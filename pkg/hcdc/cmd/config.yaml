@@ -17,7 +17,7 @@ Canals:
     ExcludeTables: [ ]             # 排除的表（正则列表）
     InstanceId: 1                 # 源实例 ID（日志文件名与位点归属）
     BatchSize: 10000              # dump 全量每批行数（默认 10000，上限 100000）
-
+    Duration: 1s                   #切隔文件时间间隔(最小值2s)
 Doris:
   Host: 127.0.0.1:9130            # Doris FE 地址 host:port
   Username: root                  # Doris 用户名
@@ -27,3 +27,4 @@ Doris:
   SchemaPrefix: ""                # 目标库名前缀（源库名拼接该前缀作为目标库名）
   MaxBadConnRetries: 3            # ErrBadConn 重试次数
   Params: "interpolateParams=true"     # SQL 参数
+  ScanInterval: 1s                #日志目录扫描间隔（零值回退默认 1s，最小值 1s）

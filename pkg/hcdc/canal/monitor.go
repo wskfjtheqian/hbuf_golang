@@ -31,7 +31,7 @@ type instanceMetrics struct {
 	CaptureBytes  atomic.Int64 // 累计采集字节数
 	CaptureErrors atomic.Int64 // 采集失败次数
 
-	// 采集滞后：源库 binlog 事件时间戳与当前时间的差距（秒，最近值，由 Canal 主循环更新）。
+	// 采集滞后：最近一次行变更或已识别 DDL 在处理时距源库事件时间的秒数。
 	replicationDelay atomic.Int64
 
 	// 上传端（日志 -> Doris，即 Doris.StreamLoad）
@@ -188,8 +188,7 @@ func (m *Monitor) CaptureError(id InstanceId) {
 	m.touch(im)
 }
 
-// ReplicationDelay 记录采集滞后（源库 binlog 事件时间戳与当前时间的差距秒数，
-// 最近值）。0 表示完全追上。
+// ReplicationDelay 记录最近一次实际变更被处理时的采集滞后，单位为秒。
 func (m *Monitor) ReplicationDelay(id InstanceId, seconds int64) {
 	if m == nil {
 		return
@@ -287,7 +286,7 @@ type Snapshot struct {
 	CaptureBytes  int64 `json:"captureBytes"`  // 累计采集字节数
 	CaptureErrors int64 `json:"captureErrors"` // 采集失败次数
 
-	ReplicationDelaySeconds int64 `json:"replicationDelaySeconds"` // 采集滞后秒数（源库位点时间 vs 当前，最近值）
+	ReplicationDelaySeconds int64 `json:"replicationDelaySeconds"` // 最近一次变更的采集滞后秒数，尚未采样时为 0
 
 	UploadRows   int64 `json:"uploadRows"`   // 累计上传行数
 	UploadBytes  int64 `json:"uploadBytes"`  // 累计上传字节数

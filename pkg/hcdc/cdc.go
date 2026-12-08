@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/canal"
@@ -15,10 +16,13 @@ import (
 )
 
 type Config struct {
-	LogDir string         `yaml:"LogDir"`
-	Canals []canal.Config `yaml:"Canals"`
-	Doris  *doris.Config  `yaml:"Doris"`
+	LogDir      string         `yaml:"LogDir"`
+	LogInterval time.Duration  `yaml:"LogInterval"`
+	Canals      []canal.Config `yaml:"Canals"`
+	Doris       *doris.Config  `yaml:"Doris"`
 }
+
+const DefaultLogInterval = time.Second
 
 // ResolveLogDir 返回所有 Canal 和 Doris 共用的日志目录。
 // 旧配置可以继续使用子项的 LogDir，前提是所填目录一致。
@@ -55,6 +59,36 @@ func (c *Config) ResolveLogDir(fallback string) (string, error) {
 	return dir, nil
 }
 
+// ResolveLogInterval 返回 Canal 切隔日志与 Doris 扫描日志共用的间隔。
+// 未设置顶层 LogInterval 时，旧配置中所有已填写的间隔必须一致。
+func (c *Config) ResolveLogInterval(fallback time.Duration) (time.Duration, error) {
+	interval := c.LogInterval
+	if interval == 0 {
+		if c.Doris != nil {
+			interval = c.Doris.ScanInterval
+		}
+		for _, source := range c.Canals {
+			if source.Duration == 0 {
+				continue
+			}
+			if interval != 0 && interval != source.Duration {
+				return 0, fmt.Errorf("日志间隔冲突（%s 与实例 %d 的 %s），请设置顶层 LogInterval", interval, source.InstanceId, source.Duration)
+			}
+			interval = source.Duration
+		}
+	}
+	if interval == 0 {
+		interval = fallback
+	}
+	if interval == 0 {
+		interval = DefaultLogInterval
+	}
+	if interval < time.Second {
+		return 0, fmt.Errorf("LogInterval 必须至少为 1s，当前为 %s", interval)
+	}
+	return interval, nil
+}
+
 func (c *Config) validateInstanceIDs() error {
 	ids := make(map[canal.InstanceId]struct{}, len(c.Canals))
 	for _, source := range c.Canals {
@@ -84,13 +118,20 @@ func (c *Config) Validate(ctx context.Context) bool {
 		hlog.Error(ctx, "%v", err)
 		return false
 	}
+	interval, err := c.ResolveLogInterval(0)
+	if err != nil {
+		hlog.Error(ctx, "%v", err)
+		return false
+	}
 	dorisConfig := *c.Doris
 	dorisConfig.LogDir = dir
+	dorisConfig.ScanInterval = interval
 	if !dorisConfig.Validate(ctx) {
 		return false
 	}
-	for i := range c.Canals {
-		if !c.Canals[i].Validate(ctx) {
+	for _, source := range c.Canals {
+		source.Duration = interval
+		if !source.Validate(ctx) {
 			return false
 		}
 	}
@@ -104,7 +145,7 @@ func (c *Config) Equal(other *Config) bool {
 	if c == nil || other == nil {
 		return false
 	}
-	if c.LogDir != other.LogDir || len(c.Canals) != len(other.Canals) {
+	if c.LogDir != other.LogDir || c.LogInterval != other.LogInterval || len(c.Canals) != len(other.Canals) {
 		return false
 	}
 	for i := range c.Canals {
@@ -156,8 +197,13 @@ func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
 	if err != nil {
 		return err
 	}
+	logInterval, err := cfg.ResolveLogInterval(0)
+	if err != nil {
+		return err
+	}
 	dorisConfig := *cfg.Doris
 	dorisConfig.LogDir = logDir
+	dorisConfig.ScanInterval = logInterval
 
 	e.monitor = canal.NewMonitor()
 
@@ -168,6 +214,7 @@ func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
 
 	for _, item := range cfg.Canals {
 		item.LogDir = logDir
+		item.Duration = logInterval
 		c := canal.NewCanal(ctx)
 		c.SetMonitor(e.monitor)
 

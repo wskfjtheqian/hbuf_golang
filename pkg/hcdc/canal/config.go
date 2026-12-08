@@ -40,7 +40,7 @@ type Config struct {
 	Localhost               string         `yaml:"Localhost"`            //主机标识（注册到源库的 hostname）
 	EventCacheCount         int            `yaml:"EventCacheCount"`      //binlog 事件缓存条数
 	FillZeroLogPos          bool           `yaml:"FillZeroLogPos"`       //binlog 位点为零时是否填充零位点
-	Duration                time.Duration  `yaml:"Duration"`             //切隔文件时间间隔(最小值2s)
+	Duration                time.Duration  `yaml:"Duration"`             //切隔文件时间间隔（最小值 1s）
 	BatchSize               int            `yaml:"BatchSize"`            //大于maxLine行数则切隔文件（最大值50000）
 }
 
@@ -65,9 +65,9 @@ func (c *Config) Validate(ctx context.Context) bool {
 		hlog.Error(ctx, "canal config instanceId must be nonzero")
 		return false
 	}
-	// Duration 零值由 LogEvent 兜底（默认 1s），仅显式小于 2s 时拒绝。
-	if c.Duration != 0 && c.Duration < 2*time.Second {
-		hlog.Error(ctx, "canal config duration must be at least 2s, got %v", c.Duration)
+	// Duration 零值由 LogEvent 兜底（默认 1s），仅显式小于 1s 时拒绝。
+	if c.Duration != 0 && c.Duration < time.Second {
+		hlog.Error(ctx, "canal config duration must be at least 1s, got %v", c.Duration)
 		return false
 	}
 	// BatchSize 零值由 dump 兜底（默认 10000），仅超过 100000 上限时拒绝。
