@@ -205,8 +205,6 @@ func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
 	dorisConfig.LogDir = logDir
 	dorisConfig.ScanInterval = logInterval
 
-	e.monitor = canal.NewMonitor()
-
 	e.doris.SetMonitor(e.monitor)
 	if err := e.doris.SetConfig(ctx, &dorisConfig); err != nil {
 		return err
