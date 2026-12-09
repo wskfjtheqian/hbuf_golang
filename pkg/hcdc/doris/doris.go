@@ -88,7 +88,7 @@ type Doris struct {
 }
 
 // SetMonitor 挂载监控器（上传与 DDL 埋点），nil 关闭统计。
-// 原子指针存储：与 loop 扫描 goroutine 的读取无竞态，可在 SetConfig 之后调用。
+// 原子指针存储：与消费和积压统计 goroutine 的读取无竞态，可在 SetConfig 之后调用。
 func (d *Doris) SetMonitor(m *canal.Monitor) {
 	d.monitor.Store(m)
 }
@@ -281,6 +281,7 @@ func (d *Doris) recordScanError(instanceId canal.InstanceId) {
 }
 
 func (d *Doris) loop() {
+	go d.monitorBacklog(d.logDir, d.scanInterval)
 	ticker := time.NewTicker(d.scanInterval)
 	defer ticker.Stop()
 	for {
@@ -293,6 +294,22 @@ func (d *Doris) loop() {
 			if err != nil {
 				herror.PrintStack(ctx, err)
 			}
+		}
+	}
+}
+
+// monitorBacklog 独立于消费循环采样，避免整批上传完成前积压指标停留在旧值。
+func (d *Doris) monitorBacklog(logDir string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for d.ctx.Err() == nil {
+		if err := d.refreshBacklog(logDir); err != nil {
+			hlog.Warn(d.ctx, "Failed to refresh log backlog: %v", err)
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }
@@ -323,25 +340,39 @@ func parseLogFileName(name string) (canal.InstanceId, int64, error) {
 	return canal.InstanceId(id), nano, nil
 }
 
-// recordBacklog 统计日志目录中按实例聚合的待处理文件积压（文件数/字节数与最老
+// refreshBacklog 统计日志目录中按实例聚合的待处理文件积压（文件数/字节数与最老
 // 文件落盘时间戳），供监控端计算采集到消费的滞后。每次扫描清零没有待处理文件的实例。
-func (d *Doris) recordBacklog(files []string) {
+func (d *Doris) refreshBacklog(logDir string) error {
 	m := d.getMonitor()
 	if m == nil {
-		return
+		return nil
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	type backlogStat struct {
 		files, bytes int64
 		oldestNano   int64
 	}
 	stats := make(map[canal.InstanceId]*backlogStat)
-	for _, path := range files {
-		instanceId, nano, err := parseLogFileName(filepath.Base(path))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		instanceId, nano, err := parseLogFileName(entry.Name())
 		if err != nil {
 			continue
 		}
-		info, err := os.Stat(path)
+		info, err := os.Stat(filepath.Join(logDir, entry.Name()))
+		if os.IsNotExist(err) {
+			// 消费循环可能已删除目录列表中的文件。
+			continue
+		}
 		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
 			continue
 		}
 		st := stats[instanceId]
@@ -363,6 +394,7 @@ func (d *Doris) recordBacklog(files []string) {
 	for id, st := range stats {
 		m.Backlog(id, st.files, st.bytes, st.oldestNano)
 	}
+	return nil
 }
 
 // ScanFile 扫描 logDir 下的 .log 文件并按文件名字典序消费：
@@ -379,10 +411,6 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 		return herror.Wrap(err)
 	}
 	sort.Strings(files)
-
-	// 统计各实例的待消费文件积压（文件数/字节数与最老文件落盘时间），供监控端
-	// 计算采集到消费的滞后。
-	d.recordBacklog(files)
 
 	for _, path := range files {
 		name := filepath.Base(path)

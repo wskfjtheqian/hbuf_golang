@@ -49,7 +49,7 @@ type instanceMetrics struct {
 	AlterTable  atomic.Int64 // 改表次数
 	DropTable   atomic.Int64 // 删表次数
 
-	// 日志扫描与积压（消费端 ScanFile 更新）
+	// 日志扫描错误和待消费日志积压。
 	ScanErrors     atomic.Int64 // 日志文件解析失败次数
 	pendingFiles   atomic.Int64 // 待消费日志文件数（最近一次扫描）
 	pendingBytes   atomic.Int64 // 待消费日志字节数（最近一次扫描）
