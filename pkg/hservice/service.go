@@ -231,13 +231,13 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 			if install, ok := s.install[key]; ok {
 				for _, item := range value {
 					if "local" == strings.ToLower(item) {
-						s.addLocalClient(install)
+						s.addLocalClient(ctx, install)
 					} else {
 						parse, err := url.Parse(item)
 						if err != nil {
 							return err
 						}
-						err = s.addHttpClient(install, parse)
+						err = s.addHttpClient(ctx, install, parse)
 						if err != nil {
 							return err
 						}
@@ -288,7 +288,7 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 	// checkSubscribe 需持锁调用（与 addHttpClient/addLocalClient 保持一致），
 	// 提前调用一次可覆盖「无已安装服务」或「客户端已就绪」两种立即满足的场景。
 	s.lock.Lock()
-	s.checkSubscribe()
+	s.checkSubscribe(ctx)
 	subscribed := s.isSubscribe
 	s.lock.Unlock()
 
@@ -697,7 +697,7 @@ func (s *Service) parseRegisterInfo(v *mvccpb.KeyValue) error {
 	if err != nil {
 		return err
 	}
-	err = s.addHttpClient(install, addr)
+	err = s.addHttpClient(context.Background(), install, addr)
 	if err != nil {
 		return err
 	}
@@ -767,7 +767,7 @@ func (s *Service) delHttpClient(install *ServerInfo, host string) error {
 }
 
 // addHttpClient 增加HTTP客户端
-func (s *Service) addHttpClient(install *ServerInfo, addr *url.URL) error {
+func (s *Service) addHttpClient(ctx context.Context, install *ServerInfo, addr *url.URL) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
@@ -809,12 +809,12 @@ func (s *Service) addHttpClient(install *ServerInfo, addr *url.URL) error {
 		host:    addr.Host,
 	})
 
-	s.checkSubscribe()
+	s.checkSubscribe(ctx)
 	return nil
 }
 
 // addLocalClient 增加本地客户端
-func (s *Service) addLocalClient(install *ServerInfo) {
+func (s *Service) addLocalClient(ctx context.Context, install *ServerInfo) {
 	s.lock.Lock()
 	c, ok := s.clients[install.name]
 	if !ok {
@@ -828,7 +828,7 @@ func (s *Service) addLocalClient(install *ServerInfo) {
 		Init:    install.init,
 		isLocal: true,
 	})
-	s.checkSubscribe()
+	s.checkSubscribe(ctx)
 	s.lock.Unlock()
 }
 
@@ -859,18 +859,22 @@ func (s *Service) GetClient(name string, dispatch Dispatch) hrpc.Init {
 }
 
 // 检测服务是否未完成订阅。调用方需持有 s.lock。
-func (s *Service) checkSubscribe() {
+func (s *Service) checkSubscribe(ctx context.Context) {
 	if !s.isSubscribe {
-		temp := true
-		for key, _ := range s.install {
-			if _, ok := s.clients[key]; !ok {
-				temp = false
-				break
+		keys := make([]string, 0, len(s.install))
+		for key, val := range s.install {
+			if val.required {
+				if _, ok := s.clients[key]; !ok {
+					keys = append(keys, key)
+				}
 			}
 		}
-		if temp {
+
+		if len(keys) == 0 {
 			s.isSubscribe = true
 			s.waitSubscribe <- true
+		} else {
+			hlog.Info(ctx, "Waiting for services to come online: %v", keys)
 		}
 	}
 }
@@ -907,12 +911,13 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 // ServerInfo 服务描述
 type ServerInfo struct {
-	s       *Service
-	methods []*hrpc.Method
-	name    string
-	id      int32
-	client  func(c *hrpc.Client) hrpc.Init
-	init    hrpc.Init
+	s        *Service
+	methods  []*hrpc.Method
+	name     string
+	id       int32
+	client   func(c *hrpc.Client) hrpc.Init
+	init     hrpc.Init
+	required bool
 }
 
 func (r *ServerInfo) Register(id int32, name string, init hrpc.Init, methods ...*hrpc.Method) {
@@ -920,12 +925,25 @@ func (r *ServerInfo) Register(id int32, name string, init hrpc.Init, methods ...
 	r.name = name
 	r.methods = methods
 	r.s.install[name] = r
+
 }
 
-func Register[T hrpc.Init](s *Service, init T, server func(r hrpc.ServerRegister, s T), client func(c *hrpc.Client) T) {
-	server(&ServerInfo{s: s, init: init, client: func(c *hrpc.Client) hrpc.Init {
+type RegisterOption func(s *ServerInfo)
+
+func WithRequired(required bool) RegisterOption {
+	return func(s *ServerInfo) {
+		s.required = required
+	}
+}
+
+func Register[T hrpc.Init](s *Service, init T, server func(r hrpc.ServerRegister, s T), client func(c *hrpc.Client) T, options ...RegisterOption) {
+	info := &ServerInfo{s: s, init: init, client: func(c *hrpc.Client) hrpc.Init {
 		return client(c)
-	}}, init)
+	}}
+	for _, option := range options {
+		option(info)
+	}
+	server(info, init)
 }
 
 func GetClient(ctx context.Context, name string) hrpc.Init {
