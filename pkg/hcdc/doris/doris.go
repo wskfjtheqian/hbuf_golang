@@ -124,6 +124,8 @@ func (d *Doris) SetConfig(ctx context.Context, cfg *Config) error {
 		return err
 	}
 
+	go d.monitorBacklog(d.logDir, d.scanInterval)
+
 	err = d.ScanFile(ctx)
 	if err != nil {
 		return err
@@ -281,7 +283,6 @@ func (d *Doris) recordScanError(instanceId canal.InstanceId) {
 }
 
 func (d *Doris) loop() {
-	go d.monitorBacklog(d.logDir, d.scanInterval)
 	ticker := time.NewTicker(d.scanInterval)
 	defer ticker.Stop()
 	for {

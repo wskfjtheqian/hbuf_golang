@@ -67,6 +67,18 @@ func (c *Canal) Dump(ctx context.Context) error {
 				}
 
 				c.eventHandler.AppendCreateTable(schema.Name, table)
+			}
+		}
+
+		for _, schema := range database.Schema {
+			if !c.FilterSchema(schema.Name) {
+				continue
+			}
+			for _, table := range schema.Table {
+				if !c.FilterTable(table.Name) {
+					continue
+				}
+
 				if err = c.dumpRows(ctx, schema.Name, table, gtidSet, batchSize); err != nil {
 					return err
 				}
