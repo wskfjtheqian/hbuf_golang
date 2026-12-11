@@ -241,6 +241,16 @@ func (h *LogEvent) AppendCreateTable(schema string, create *ddl.Table) {
 	h.lock.Unlock()
 }
 
+// AppendDumpDone 追加全量同步完成标记行（dump 使用）：消费端仅在消费到该标记后才
+// 允许持久化快照位点。没有该标记时 dump 中途退出重启会重新全量（不依赖位点跳过），
+// 避免首次同步未完成就保存位点导致的历史数据缺失。
+func (h *LogEvent) AppendDumpDone() {
+	h.lock.Lock()
+	h.logFile.Rows = append(h.logFile.Rows, ddl.Row{Action: ddl.ActionDumpDone})
+	h.markRotate()
+	h.lock.Unlock()
+}
+
 // Sync 写入位点行并按需切隔（复用 OnPosSynced）：dump 以快照位点作为文件位点，
 // 同时作为文件头 StartGtid（与 binlog 路径的 OnGTID 对齐）。
 func (h *LogEvent) Sync(gtid mysql.GTIDSet, force bool) error {

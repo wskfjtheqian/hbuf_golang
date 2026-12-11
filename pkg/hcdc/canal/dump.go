@@ -88,6 +88,13 @@ func (c *Canal) Dump(ctx context.Context) error {
 			return herror.Wrap(err)
 		}
 
+		// dump 完整落盘后再写入完成标记：消费端只有消费到该标记才持久化快照位点，
+		// dump 中途退出重启时位点仍为空，重新全量而不依赖位点跳过，避免历史数据缺失。
+		c.eventHandler.AppendDumpDone()
+		if err = c.eventHandler.Sync(gtidSet, true); err != nil {
+			return herror.Wrap(err)
+		}
+
 		c.SetGTID(gtidSet)
 		c.SetDatabase(database)
 		hlog.Info(ctx, "dump done, instance %d position %s", cfg.InstanceId, gtidSet)

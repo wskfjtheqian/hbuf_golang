@@ -170,6 +170,10 @@ const ActionDropTable Action = 10
 // ActionDropIndex 删除索引（独立 DROP INDEX 语句）
 const ActionDropIndex Action = 11
 
+// ActionDumpDone 全量同步完成标记（dump 完成时写入）：消费端据此确认全量数据
+// 已完整写入，快照位点才允许持久化，防止 dump 中途退出后重启跳过全量导致数据缺失。
+const ActionDumpDone Action = 12
+
 func (e Action) Pointer() *Action {
 	pointer := e
 	return &pointer
@@ -188,6 +192,7 @@ var actionMap = map[Action]string{
 	ActionDelete:       "Delete",
 	ActionDropTable:    "DropTable",
 	ActionDropIndex:    "DropIndex",
+	ActionDumpDone:     "DumpDone",
 }
 
 func (e Action) ToName() string {
@@ -207,6 +212,7 @@ var actionValues = map[string]Action{
 	"Delete":       ActionDelete,
 	"DropTable":    ActionDropTable,
 	"DropIndex":    ActionDropIndex,
+	"DumpDone":     ActionDumpDone,
 }
 
 func ActionValues() map[string]Action {

@@ -68,6 +68,7 @@ func NewDoris(ctx context.Context) *Doris {
 		rows:             make(map[canal.InstanceId]map[canal.SchemaName]map[canal.TableName]*RowData),
 		position:         make(map[canal.InstanceId]string),
 		consumedPosition: make(map[canal.InstanceId]string),
+		dumpDone:         make(map[canal.InstanceId]bool),
 	}
 }
 
@@ -84,7 +85,8 @@ type Doris struct {
 	rows             map[canal.InstanceId]map[canal.SchemaName]map[canal.TableName]*RowData
 	position         map[canal.InstanceId]string
 	consumedPosition map[canal.InstanceId]string
-	scanLock         sync.Mutex // ScanFile 互斥：消费循环与启动时同步扫描不可并发
+	dumpDone         map[canal.InstanceId]bool // 实例全量同步是否已完成（见 dumpCompleted）
+	scanLock         sync.Mutex                // ScanFile 互斥：消费循环与启动时同步扫描不可并发
 }
 
 // SetMonitor 挂载监控器（上传与 DDL 埋点），nil 关闭统计。
@@ -439,6 +441,12 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 		// 2. 起始位点（文件头 StartGtid）被覆盖但结束位点未覆盖：文件横跨已消费区间
 		//    （canal 从旧位点重放），未覆盖事务仍需消费，重复事务依赖幂等重放。
 		consumedPos := d.consumedPositionOf(withContext, canal.InstanceId(instanceId))
+		// 全量完成状态惰性初始化（每实例一次）：启动时位点表已有持久化位点说明历史
+		// 上完成过 dump；否则处于首轮 dump 阶段，只有消费到 DumpDone 标记才置完成，
+		// 期间消费的文件不持久化位点（见 flushRows）。
+		if _, ok := d.dumpDone[canal.InstanceId(instanceId)]; !ok {
+			d.dumpDone[canal.InstanceId(instanceId)] = consumedPos != ""
+		}
 
 		if pos := lastPosSynced(logFile); pos != "" && gtidContains(consumedPos, pos) && !gtidContains(pos, consumedPos) {
 			if err := os.Remove(path); err != nil {
@@ -490,6 +498,10 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			return true, nil
 		}
 		d.position[instanceId] = row.PosSynced.Pos
+		return true, nil
+	case ddl.ActionDumpDone:
+		// 全量同步完成标记：此后快照位点才允许持久化，重启后才可跳过全量。
+		d.dumpDone[instanceId] = true
 		return true, nil
 	case ddl.ActionInsert:
 		if row.Insert == nil {
@@ -721,8 +733,13 @@ func (d *Doris) flushRows(ctx context.Context, instanceId canal.InstanceId) erro
 	}
 	// 位点为空时不保存：无位点的文件消费不推进位点，也不覆盖已有位点。
 	if pos := d.position[instanceId]; pos != "" {
-		if err := d.SaveLogPosition(ctx, instanceId, pos); err != nil {
-			return err
+		// 全量未完成前不持久化位点：dump 分批写入多个文件，若中途退出，未持久化的
+		// 位点保证重启后重新全量（位点空→canal 重新 dump），避免跳过 dump 造成
+		// 历史数据缺失。只有消费到 DumpDone 标记（或启动时已有位点）才允许保存。
+		if d.dumpDone[instanceId] {
+			if err := d.SaveLogPosition(ctx, instanceId, pos); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
