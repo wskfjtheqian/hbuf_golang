@@ -446,6 +446,12 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 		// 期间消费的文件不持久化位点（见 flushRows）。
 		if _, ok := d.dumpDone[canal.InstanceId(instanceId)]; !ok {
 			d.dumpDone[canal.InstanceId(instanceId)] = consumedPos != ""
+			if consumedPos != "" {
+				// 位点存在即视为全量已完成：若该位点是旧版本 bug 遗留的 dump 中间
+				// 位点，需人工清位点表后重启重新全量。
+				hlog.Warn(withContext, "instance %d: persisted position %s exists, dump treated as completed; "+
+					"clear cdc_record.log_position if full sync is actually incomplete", instanceId, consumedPos)
+			}
 		}
 
 		if pos := lastPosSynced(logFile); pos != "" && gtidContains(consumedPos, pos) && !gtidContains(pos, consumedPos) {

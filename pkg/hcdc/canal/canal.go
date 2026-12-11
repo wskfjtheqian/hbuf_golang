@@ -367,7 +367,8 @@ func (c *Canal) GetDatabase(ctx context.Context) (*ddl.Database, error) {
 }
 
 func (c *Canal) GetSchemaList(ctx context.Context) ([]*ddl.Schema, error) {
-	query := "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA"
+	// 按字典序返回：dump 遍历顺序可确定，断点续传的执行路径可复现。
+	query := "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME"
 	rr, err := c.Execute(ctx, query)
 	if err != nil {
 		return nil, herror.Wrap(err)
@@ -395,7 +396,8 @@ func (c *Canal) GetSchemaList(ctx context.Context) ([]*ddl.Schema, error) {
 
 func (c *Canal) GetTableList(ctx context.Context, schema string) ([]*ddl.Table, error) {
 	// 只取基表：视图的 SHOW CREATE TABLE 返回 CREATE VIEW 语句，ParseTable 会返回 nil。
-	query := "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'"
+	// 按字典序返回：dump 遍历顺序可确定，断点续传的执行路径可复现。
+	query := "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
 	rr, err := c.Execute(ctx, query, string(schema))
 	if err != nil {
 		return nil, herror.Wrap(err)

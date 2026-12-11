@@ -244,7 +244,8 @@ func (c *Doris) WaitSchemaChangeComplete(ctx context.Context, schema canal.Schem
 }
 
 func (d *Doris) GetSchemaList(ctx context.Context) ([]*ddl.Schema, error) {
-	query := "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA"
+	// 按字典序返回：与 canal 端一致，遍历顺序可确定。
+	query := "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA ORDER BY SCHEMA_NAME"
 	return d.retry(ctx, func(ctx context.Context) ([]*ddl.Schema, error) {
 		db := d.db.Load()
 		if db == nil {
@@ -296,7 +297,8 @@ func (d *Doris) GetTableList(ctx context.Context, schemas ...canal.SchemaName) (
 
 // getTableNames 查询指定库下的全部表名。
 func (d *Doris) getTableNames(ctx context.Context, schema canal.SchemaName) ([]canal.TableName, error) {
-	query := "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ?"
+	// 按字典序返回：与 canal 端一致，遍历顺序可确定。
+	query := "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME"
 	return d.retry(ctx, func(ctx context.Context) ([]canal.TableName, error) {
 		db := d.db.Load()
 		if db == nil {

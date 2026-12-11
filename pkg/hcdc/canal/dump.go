@@ -26,6 +26,10 @@ func (c *Canal) Dump(ctx context.Context) error {
 	}
 
 	if c.SyncedGTIDSet().IsEmpty() {
+		// 断点进度：上次 dump 中途退出时已完成的表跳过重新全量（数据已落日志/Doris），
+		// 仅对剩余表 dump；增量续传从进度里最旧的快照位点开始（见 Dump 完成处）。
+		progress := loadDumpProgress(cfg.LogDir, cfg.InstanceId)
+
 		_, err := c.db.ExecContext(ctx, "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 		if err != nil {
 			return herror.Wrap(err)
@@ -62,7 +66,7 @@ func (c *Canal) Dump(ctx context.Context) error {
 				continue
 			}
 			for _, table := range schema.Table {
-				if !c.FilterTable(table.Name) {
+				if !c.FilterTable(table.Name) || progress.has(schema.Name, table.Name) {
 					continue
 				}
 
@@ -75,12 +79,16 @@ func (c *Canal) Dump(ctx context.Context) error {
 				continue
 			}
 			for _, table := range schema.Table {
-				if !c.FilterTable(table.Name) {
+				if !c.FilterTable(table.Name) || progress.has(schema.Name, table.Name) {
 					continue
 				}
 
 				if err = c.dumpRows(ctx, schema.Name, table, gtidSet, batchSize); err != nil {
 					return err
+				}
+				// 每张表完成后立即落盘进度：重启后该表跳过重新全量。
+				if err = progress.mark(cfg.LogDir, cfg.InstanceId, schema.Name, table.Name, gtidSet.String()); err != nil {
+					return herror.Wrap(err)
 				}
 			}
 		}
@@ -88,7 +96,21 @@ func (c *Canal) Dump(ctx context.Context) error {
 			return herror.Wrap(err)
 		}
 
-		// dump 完整落盘后再写入完成标记：消费端只有消费到该标记才持久化快照位点，
+		// 增量起点取进度里最旧的快照位点：断点续传轮已完成表的位点早于本次快照，
+		// 从最旧位点重放可补齐已完成表在两次快照之间的变更（重复区间幂等）。
+		// 必须先于 DumpDone 标记落盘：标记文件的位点即消费端持久化的首个位点，若以
+		// 本次快照位点落盘而增量从最旧位点重放，两者之间的窗口期重启会丢失区间。
+		// 解析失败返回错误（而非静默降级）：否则已完成表在两次快照间的变更无任何
+		// 机制补齐，数据静默缺失。
+		if progress.MinGTID != "" {
+			set, e := gomysql.ParseGTIDSet(cfg.Flavor, progress.MinGTID)
+			if e != nil {
+				return herror.Wrap(e)
+			}
+			gtidSet = set
+		}
+
+		// dump 完整落盘后再写入完成标记：消费端只有消费到该标记才持久化位点，
 		// dump 中途退出重启时位点仍为空，重新全量而不依赖位点跳过，避免历史数据缺失。
 		c.eventHandler.AppendDumpDone()
 		if err = c.eventHandler.Sync(gtidSet, true); err != nil {
@@ -97,7 +119,12 @@ func (c *Canal) Dump(ctx context.Context) error {
 
 		c.SetGTID(gtidSet)
 		c.SetDatabase(database)
+		removeDumpProgress(cfg.LogDir, cfg.InstanceId)
 		hlog.Info(ctx, "dump done, instance %d position %s", cfg.InstanceId, gtidSet)
+	} else {
+		// 位点已恢复（dump 曾完整完成）：清理崩溃窗口残留的进度文件，避免未来
+		// 重建全量（清位点）时残留进度误跳过所有表。
+		removeDumpProgress(cfg.LogDir, cfg.InstanceId)
 	}
 	return nil
 }

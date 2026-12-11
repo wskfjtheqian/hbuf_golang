@@ -284,20 +284,29 @@ func cleanTempFiles(logDir string, instanceId InstanceId) {
 		return
 	}
 	suffix := "_" + strconv.FormatInt(int64(instanceId), 10) + ".temp"
+	// 进度文件的崩溃残留 temp（dump_{id}.progress.temp），与日志 temp 一并清理。
+	progressTemp := "dump_" + strconv.FormatInt(int64(instanceId), 10) + ".progress.temp"
 	for _, entry := range entries {
-		timestamp, ok := strings.CutSuffix(entry.Name(), suffix)
+		name := entry.Name()
+		if name == progressTemp {
+			if entry.Type().IsRegular() {
+				_ = os.Remove(filepath.Join(logDir, name))
+			}
+			continue
+		}
+		timestamp, ok := strings.CutSuffix(name, suffix)
 		if !ok || !entry.Type().IsRegular() {
 			continue
 		}
 		if _, err := strconv.ParseInt(timestamp, 10, 64); err != nil {
 			continue
 		}
-		path := filepath.Join(logDir, entry.Name())
+		path := filepath.Join(logDir, name)
 		if err := os.Remove(path); err != nil {
 			hlog.Error(hlog.NewContext(), "clean temp file %s: %v", path, err)
 			continue
 		}
-		hlog.Info(hlog.NewContext(), "cleaned stale temp file %s", entry.Name())
+		hlog.Info(hlog.NewContext(), "cleaned stale temp file %s", name)
 	}
 }
 
