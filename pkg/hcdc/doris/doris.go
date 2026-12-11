@@ -722,21 +722,21 @@ func (t *RowData) append(values []string, op int) {
 // 其余数据行作为 StreamLoad 的 body（与 hcdc 的 ReadFile 剥离首行一致）。
 // 无论成败都清空缓冲：失败时数据仍保留在日志文件中，下轮重新缓冲重试，避免重复追加。
 func (d *Doris) flushRows(ctx context.Context, instanceId canal.InstanceId) error {
-	schemas, ok := d.rows[instanceId]
-	if !ok {
-		return nil
-	}
-	defer delete(d.rows, instanceId)
-	for schema, tables := range schemas {
-		for table, data := range tables {
-			if len(data.columns) == 0 {
-				continue
-			}
-			if err := d.StreamLoad(ctx, instanceId, canal.SchemaName(d.targetSchema(string(schema))), table, data.columns, &data.buffer); err != nil {
-				return err
+	if schemas, ok := d.rows[instanceId]; ok {
+		defer delete(d.rows, instanceId)
+		for schema, tables := range schemas {
+			for table, data := range tables {
+				if len(data.columns) == 0 {
+					continue
+				}
+				if err := d.StreamLoad(ctx, instanceId, canal.SchemaName(d.targetSchema(string(schema))), table, data.columns, &data.buffer); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	// 位点保存与数据缓冲解耦：DumpDone 标记文件只有标记行、无 DML 缓冲，若因
+	// 缓冲为空提前返回，dump 完成后位点表始终为空，重启后反复重新全量。
 	// 位点为空时不保存：无位点的文件消费不推进位点，也不覆盖已有位点。
 	if pos := d.position[instanceId]; pos != "" {
 		// 全量未完成前不持久化位点：dump 分批写入多个文件，若中途退出，未持久化的
