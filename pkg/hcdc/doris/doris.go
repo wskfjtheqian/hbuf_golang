@@ -440,6 +440,9 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 		//    跳过会丢数据；相等位点重放依赖幂等兜底。
 		// 2. 起始位点（文件头 StartGtid）被覆盖但结束位点未覆盖：文件横跨已消费区间
 		//    （canal 从旧位点重放），未覆盖事务仍需消费，重复事务依赖幂等重放。
+		// 3. 含 DumpDone 标记的文件永不按位点跳过：断点续传轮标记文件位点取最旧
+		//    快照位点（MinGTID），早于本轮 dump 数据文件的快照位点，位点判断会将其
+		//    误判为过期文件直接删除，丢失完成标记后位点永不持久化、重启反复全量。
 		consumedPos := d.consumedPositionOf(withContext, canal.InstanceId(instanceId))
 		// 全量完成状态惰性初始化（每实例一次）：启动时位点表已有持久化位点说明历史
 		// 上完成过 dump；否则处于首轮 dump 阶段，只有消费到 DumpDone 标记才置完成，
@@ -454,12 +457,14 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 			}
 		}
 
-		if pos := lastPosSynced(logFile); pos != "" && gtidContains(consumedPos, pos) && !gtidContains(pos, consumedPos) {
-			if err := os.Remove(path); err != nil {
-				return herror.Wrap(err)
+		if !hasDumpDone(logFile) {
+			if pos := lastPosSynced(logFile); pos != "" && gtidContains(consumedPos, pos) && !gtidContains(pos, consumedPos) {
+				if err := os.Remove(path); err != nil {
+					return herror.Wrap(err)
+				}
+				hlog.Info(withContext, "scan file %s already consumed, removed", name)
+				continue
 			}
-			hlog.Info(withContext, "scan file %s already consumed, removed", name)
-			continue
 		}
 		if logFile.StartGtid != "" && gtidContains(consumedPos, logFile.StartGtid) {
 			hlog.Info(withContext, "scan file %s overlaps consumed position, replay idempotently", name)
@@ -508,6 +513,7 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 	case ddl.ActionDumpDone:
 		// 全量同步完成标记：此后快照位点才允许持久化，重启后才可跳过全量。
 		d.dumpDone[instanceId] = true
+		hlog.Info(ctx, "consume DumpDone marker, instance %d", instanceId)
 		return true, nil
 	case ddl.ActionInsert:
 		if row.Insert == nil {
@@ -743,12 +749,24 @@ func (d *Doris) flushRows(ctx context.Context, instanceId canal.InstanceId) erro
 		// 位点保证重启后重新全量（位点空→canal 重新 dump），避免跳过 dump 造成
 		// 历史数据缺失。只有消费到 DumpDone 标记（或启动时已有位点）才允许保存。
 		if d.dumpDone[instanceId] {
+			hlog.Info(ctx, "save log position %s for instance %d", pos, instanceId)
 			if err := d.SaveLogPosition(ctx, instanceId, pos); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// hasDumpDone 判断日志文件是否含全量同步完成标记行。含标记的文件携带状态转换
+// （消费后才允许持久化位点），位点再旧也必须逐行消费，不得按位点跳过。
+func hasDumpDone(logFile *ddl.File) bool {
+	for i := range logFile.Rows {
+		if logFile.Rows[i].Action == ddl.ActionDumpDone {
+			return true
+		}
+	}
+	return false
 }
 
 // lastPosSynced 返回日志文件中最后一行位点同步行的 GTID，无则返回空。
