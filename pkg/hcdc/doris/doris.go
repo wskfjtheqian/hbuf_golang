@@ -453,7 +453,7 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 				// 位点存在即视为全量已完成：若该位点是旧版本 bug 遗留的 dump 中间
 				// 位点，需人工清位点表后重启重新全量。
 				hlog.Warn(withContext, "instance %d: persisted position %s exists, dump treated as completed; "+
-					"clear cdc_record.log_position if full sync is actually incomplete", instanceId, consumedPos)
+					"clear %s.log_position if full sync is actually incomplete", instanceId, consumedPos, d.quotedRecordSchema())
 			}
 		}
 
@@ -824,6 +824,14 @@ func (d *Doris) targetSchema(src string) string {
 		return src
 	}
 	return cfg.SchemaPrefix + src
+}
+
+func (d *Doris) recordSchema() canal.SchemaName {
+	return canal.SchemaName(d.targetSchema("cdc_record"))
+}
+
+func (d *Doris) quotedRecordSchema() string {
+	return canal.QuoteIdentifier(string(d.recordSchema()))
 }
 
 // exec 执行单条 DDL SQL。

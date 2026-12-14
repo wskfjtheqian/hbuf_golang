@@ -70,7 +70,7 @@ func (d *Doris) SaveLogTable(ctx context.Context, instanceId canal.InstanceId, s
 	values.WriteString("1")
 
 	_, err := d.retry(ctx, func(ctx context.Context) (int, error) {
-		return 0, d.StreamLoad(ctx, instanceId, "cdc_record", "log_table", columns, &values)
+		return 0, d.StreamLoad(ctx, instanceId, d.recordSchema(), "log_table", columns, &values)
 	})
 	return err
 }
@@ -80,7 +80,7 @@ func (d *Doris) SaveLogTable(ctx context.Context, instanceId canal.InstanceId, s
 // GTID 大小用集合包含关系在应用层判断（字符串无法直接比较），无法解析的位点按
 // 不可比处理。无任何快照时返回空库结构（canal 端会回退动态获取）。
 func (d *Doris) ReadLogDatabase(ctx context.Context, instanceId canal.InstanceId, gtid gomysql.GTIDSet) (*ddl.Database, error) {
-	query := "SELECT schema_name, table_name, create_schema, gtid, updated_at FROM cdc_record.log_table WHERE instance_id = ?"
+	query := "SELECT schema_name, table_name, create_schema, gtid, updated_at FROM " + d.quotedRecordSchema() + ".log_table WHERE instance_id = ?"
 	return d.retry(ctx, func(ctx context.Context) (*ddl.Database, error) {
 		db := d.db.Load()
 		if db == nil {
@@ -165,14 +165,14 @@ func (d *Doris) SaveLogPosition(ctx context.Context, instanceId canal.InstanceId
 	values.WriteString("1")
 
 	_, err := d.retry(ctx, func(ctx context.Context) (int, error) {
-		return 0, d.StreamLoad(ctx, instanceId, "cdc_record", "log_position", columns, &values)
+		return 0, d.StreamLoad(ctx, instanceId, d.recordSchema(), "log_position", columns, &values)
 	})
 	return err
 }
 
 // ReadLogPosition 读取指定实例的 GTID 位点，无记录时返回空字符串。
 func (d *Doris) ReadLogPosition(ctx context.Context, instanceId canal.InstanceId) (string, error) {
-	query := "SELECT gtid FROM cdc_record.log_position WHERE instance_id = ? "
+	query := "SELECT gtid FROM " + d.quotedRecordSchema() + ".log_position WHERE instance_id = ?"
 	return d.retry(ctx, func(ctx context.Context) (string, error) {
 		db := d.db.Load()
 		if db == nil {
@@ -212,12 +212,13 @@ type SnapshotStat struct {
 // ReadLogSnapshots 返回指定实例按库聚合的建表快照统计（快照表数、记录数与最新
 // 快照时间），供监控面板展示；instanceId 为 0 时汇总全部实例，无记录时返回空列表。
 func (d *Doris) ReadLogSnapshots(ctx context.Context, instanceId canal.InstanceId) ([]SnapshotStat, error) {
-	query := "SELECT schema_name, COUNT(DISTINCT table_name), COUNT(*), MAX(updated_at) FROM cdc_record.log_table WHERE instance_id = ? GROUP BY schema_name ORDER BY schema_name"
-	args := []any{instanceId}
-	if instanceId == 0 {
-		query = "SELECT schema_name, COUNT(DISTINCT table_name), COUNT(*), MAX(updated_at) FROM cdc_record.log_table GROUP BY schema_name ORDER BY schema_name"
-		args = nil
+	query := "SELECT schema_name, COUNT(DISTINCT table_name), COUNT(*), MAX(updated_at) FROM " + d.quotedRecordSchema() + ".log_table"
+	var args []any
+	if instanceId != 0 {
+		query += " WHERE instance_id = ?"
+		args = []any{instanceId}
 	}
+	query += " GROUP BY schema_name ORDER BY schema_name"
 	return d.retry(ctx, func(ctx context.Context) ([]SnapshotStat, error) {
 		db := d.db.Load()
 		if db == nil {
@@ -253,7 +254,7 @@ type PositionRow struct {
 // ReadLogPositions 返回全部实例的持久化位点列表（按实例 ID 升序），无记录时
 // 返回空列表。
 func (d *Doris) ReadLogPositions(ctx context.Context) ([]PositionRow, error) {
-	query := "SELECT instance_id, gtid FROM cdc_record.log_position ORDER BY instance_id"
+	query := "SELECT instance_id, gtid FROM " + d.quotedRecordSchema() + ".log_position ORDER BY instance_id"
 	return d.retry(ctx, func(ctx context.Context) ([]PositionRow, error) {
 		db := d.db.Load()
 		if db == nil {

@@ -120,10 +120,12 @@ Doris:
   Password: ""
   Schema: ""
   LoadURL: http://127.0.0.1:8140/
-  SchemaPrefix: ""             # 目标库名前缀（源库名拼接后作为 Doris 目标库名）
+  SchemaPrefix: ""             # 业务库和 cdc_record 记录库共用的目标库名前缀
   MaxBadConnRetries: 3         # ErrBadConn 重试次数
   Params: "interpolateParams=true"
 ```
+
+`Doris.SchemaPrefix` 默认为空。设置为 `dev_` 时，源库 `shop` 同步到 `dev_shop`，位点和表结构快照保存在 `dev_cdc_record`。升级前已配置前缀的实例如需从原位点续传，请在启动前将原 `cdc_record` 中对应实例的 `log_position` 和 `log_table` 记录迁移到带前缀的库。程序不会自动迁移。
 
 顶层 `LogDir` 供所有 Canal 写入和 Doris 消费。旧配置可继续使用子项的 `LogDir`，所有已填写的目录需一致。相对路径以进程的工作目录为准。
 

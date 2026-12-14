@@ -98,12 +98,13 @@ func (d *Doris) alterApplied(ctx context.Context, srcSchema, table, createSql st
 
 // CreateLogRecord 创建 CDC 记录表。
 func (d *Doris) CreateLogRecord(ctx context.Context) error {
+	schema := d.quotedRecordSchema()
 	_, err := d.retry(ctx, func(ctx context.Context) (sql.Result, error) {
 		db := d.db.Load()
 		if db == nil {
 			return nil, herror.NewError("not find database config")
 		}
-		return db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS cdc_record")
+		return db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+schema)
 	})
 	if err != nil {
 		return err
@@ -115,7 +116,7 @@ func (d *Doris) CreateLogRecord(ctx context.Context) error {
 			return nil, herror.NewError("not find database config")
 		}
 		return db.ExecContext(ctx, `
-			CREATE TABLE IF NOT EXISTS cdc_record.log_position (
+			CREATE TABLE IF NOT EXISTS `+schema+`.log_position (
 				instance_id BIGINT NOT NULL COMMENT '实例ID',
 				gtid VARCHAR(60) NOT NULL DEFAULT '' COMMENT 'GTID 集合',
 			    updated_at DATETIME NOT NULL COMMENT '更新时间'
@@ -139,7 +140,7 @@ func (d *Doris) CreateLogRecord(ctx context.Context) error {
 			return nil, herror.NewError("not find database config")
 		}
 		return db.ExecContext(ctx, `
-			CREATE TABLE IF NOT EXISTS cdc_record.log_table (
+			CREATE TABLE IF NOT EXISTS `+schema+`.log_table (
 				instance_id BIGINT NOT NULL COMMENT '实例ID',
 				schema_name VARCHAR(128) NOT NULL COMMENT '源库名',
 				table_name VARCHAR(128) NOT NULL COMMENT '源表名',

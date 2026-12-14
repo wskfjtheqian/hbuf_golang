@@ -16,7 +16,7 @@ type Config struct {
 	Schema            string        `yaml:"Schema"`            // 数据库名称
 	LoadURL           string        `yaml:"LoadURL"`           //Stream Load 上传地址（如 http://127.0.0.1:8440/）
 	LogDir            string        `yaml:"LogDir"`            // 日志文件目录，ScanFile 扫描的目录（与 canal 端写入同目录）。
-	SchemaPrefix      string        `yaml:"SchemaPrefix"`      // SchemaPrefix 目标库名前缀。同步到 Doris 时，源 MySQL 库名会拼接该前缀作为目标库名，
+	SchemaPrefix      string        `yaml:"SchemaPrefix"`      // 业务库和 cdc_record 记录库共用的目标库名前缀
 	MaxBadConnRetries int           `yaml:"MaxBadConnRetries"` //ErrBadConn 重试次数（负数不合法）
 	ScanInterval      time.Duration `yaml:"ScanInterval"`      //日志目录扫描间隔（零值回退默认 1s，最小值 1s）
 	Params            string        `yaml:"Params"`
