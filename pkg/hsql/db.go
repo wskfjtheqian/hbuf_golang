@@ -264,6 +264,5 @@ func Transaction(ctx context.Context, fn func(ctx context.Context) error) error 
 	if err != nil {
 		return err
 	}
-	_ = tx.Commit()
-	return nil
+	return tx.Commit()
 }
