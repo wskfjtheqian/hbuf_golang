@@ -19,7 +19,8 @@ type Config struct {
 	SchemaPrefix      string        `yaml:"SchemaPrefix"`      // 业务库和 cdc_record 记录库共用的目标库名前缀
 	MaxBadConnRetries int           `yaml:"MaxBadConnRetries"` //ErrBadConn 重试次数（负数不合法）
 	ScanInterval      time.Duration `yaml:"ScanInterval"`      //日志目录扫描间隔（零值回退默认 1s，最小值 1s）
-	Params            string        `yaml:"Params"`
+	Params            string        `yaml:"Params"`            // 连接参数
+	CloudCluster      string        `yaml:"CloudCluster"`      // 云集群名称
 }
 
 func (c *Config) Validate(ctx context.Context) bool {

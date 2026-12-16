@@ -209,6 +209,9 @@ func (d *Doris) StreamLoad(ctx context.Context, instanceId canal.InstanceId, sch
 	req.SetBasicAuth(cfg.Username, cfg.Password)
 	req.Header.Set("Expect", "100-continue")
 	req.Header.Set("column_separator", ",")
+	if len(cfg.CloudCluster) > 0 {
+		req.Header.Set("cloud_cluster", cfg.CloudCluster)
+	}
 
 	// ✨ 核心映射：动态把从文件首行解析出来的 columns 传给 Doris
 	req.Header.Set("columns", strings.Join(columns, ","))
