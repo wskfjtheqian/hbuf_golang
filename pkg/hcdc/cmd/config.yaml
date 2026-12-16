@@ -27,3 +27,4 @@ Doris:
   SchemaPrefix: ""                # 业务库和 cdc_record 记录库共用的目标库名前缀
   MaxBadConnRetries: 3            # ErrBadConn 重试次数
   Params: "interpolateParams=true"     # SQL 参数
+  CloudCluster: ""                #云集群名称
