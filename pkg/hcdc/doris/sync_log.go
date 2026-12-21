@@ -50,6 +50,11 @@ func logColumnToDorisType(col *ddl.Column) (string, string) {
 	case pmysql.TypeDate, uint8(pmysql.TypeNewDate):
 		return "DATEV2", ""
 	case pmysql.TypeDatetime, uint8(pmysql.TypeTimestamp):
+		// 保留小数秒精度：源 DATETIME(fsp)/TIMESTAMP(fsp) 映射为 DATETIMEV2(fsp)，
+		// 否则 Doris 默认秒级精度会把微秒截断（源无显式精度时语义一致，不输出参数）。
+		if args.Scale != nil && *args.Scale > 0 {
+			return "DATETIMEV2", "(" + strconv.Itoa(int(*args.Scale)) + ")"
+		}
 		return "DATETIMEV2", ""
 	case pmysql.TypeDuration:
 		return "TIME", ""
