@@ -68,7 +68,7 @@ func (c *etcdConfig) Watch(ctx context.Context) error {
 
 	rch := c.client.Watch(ctx, "config")
 	for wResp := range rch {
-		ctx = hlog.WithContext(ctx, "")
+		ctx1 := hlog.WithContext(ctx, "")
 		for _, ev := range wResp.Events {
 			var value string
 			if clientv3.EventTypeDelete == ev.Type {
@@ -77,14 +77,17 @@ func (c *etcdConfig) Watch(ctx context.Context) error {
 				value = string(ev.Kv.Value)
 			}
 			if value != c.value && nil != c.onChange {
-				hlog.Info(ctx, "config file change: %s", value)
-				config, err := generateConfig(ctx, value, c.keyVal)
+				hlog.Info(ctx1, "config file change: %s", value)
+				config, err := generateConfig(ctx1, value, c.keyVal)
 				if err != nil {
-					herror.PrintStack(ctx, err)
+					herror.PrintStack(ctx1, err)
 					return err
 				}
-				hlog.Debug(ctx, "config change:%s"+config)
-				c.onChange(ctx, config)
+				hlog.Debug(ctx1, "config change:%s"+config)
+				err = c.onChange(ctx1, config)
+				if err != nil {
+					herror.PrintStack(ctx1, err)
+				}
 			}
 			c.value = value
 		}

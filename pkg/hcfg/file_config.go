@@ -67,27 +67,27 @@ func (c *fileConfig) Watch(ctx context.Context) error {
 	go func() {
 		hlog.Info(ctx, "start watch config file: %s", c.path)
 		for {
-			ctx = hlog.WithContext(ctx, "")
+			ctx1 := hlog.WithContext(ctx, "")
 			select {
 			case event, ok := <-c.watcher.Events:
 				if !ok {
 					return
 				}
 				if event.Op&event.Op == fsnotify.Write {
-					hlog.Info(ctx, "config file change: %s", c.path)
+					hlog.Info(ctx1, "config file change: %s", c.path)
 					buffer, err := os.ReadFile(c.path)
 					if err != nil {
-						hlog.Error(ctx, "read config file error: %s", c.path)
+						hlog.Error(ctx1, "read config file error: %s", c.path)
 						return
 					}
 					value := string(buffer)
 					if value != c.value && nil != c.onChange {
-						config, err := generateConfig(ctx, value, c.keyVal)
+						config, err := generateConfig(ctx1, value, c.keyVal)
 						if err != nil {
-							herror.PrintStack(ctx, err)
+							herror.PrintStack(ctx1, err)
 							return
 						}
-						c.onChange(ctx, config)
+						c.onChange(ctx1, config)
 					}
 					c.value = value
 				}
@@ -95,8 +95,8 @@ func (c *fileConfig) Watch(ctx context.Context) error {
 				if !ok {
 					return
 				}
-				hlog.Error(ctx, "watch error: %s", err)
-			case <-ctx.Done():
+				hlog.Error(ctx1, "watch error: %s", err)
+			case <-ctx1.Done():
 				return
 			}
 		}

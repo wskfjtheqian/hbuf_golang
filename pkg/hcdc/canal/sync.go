@@ -45,14 +45,14 @@ func (c *Canal) startSyncer(ctx context.Context) (*replication.BinlogStreamer, e
 	hlog.Info(ctx, "start sync binlog at GTID set %v", clone)
 	return s, nil
 }
-func (c *Canal) runSyncBinlog(ctx context.Context) error {
-	s, err := c.startSyncer(ctx)
+func (c *Canal) runSyncBinlog(ctx1 context.Context) error {
+	s, err := c.startSyncer(ctx1)
 	if err != nil {
 		return err
 	}
 
 	for {
-		ctx = hlog.WithContext(ctx, "")
+		ctx := hlog.WithContext(ctx1, "")
 		ev, err := s.GetEvent(ctx)
 		if err != nil {
 			return herror.Wrap(err)
