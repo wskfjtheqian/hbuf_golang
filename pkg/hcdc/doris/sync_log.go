@@ -2,6 +2,7 @@ package doris
 
 import (
 	"context"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -212,11 +213,18 @@ func reorderKeyColumns(columns []ddl.Column, keys []string) []ddl.Column {
 	return out
 }
 
+var numericDefault = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$`)
+
 // cleanDefault 清洗列 DEFAULT 为 Doris 可解析形式：
 // 零日期（'0000-00-00...'）Doris 无法解析，返回空串跳过 DEFAULT；
 // 日期时间列的 current_timestamp(n) 带精度写法归一化为 CURRENT_TIMESTAMP。
 func cleanDefault(typ, def string) string {
-	unquoted := strings.Trim(strings.TrimSpace(def), "'\"")
+	literal := strings.TrimSpace(def)
+	// 兼容要求数值默认值带引号的 Doris 解析器，保留原始精度。
+	if numericDefault.MatchString(literal) {
+		return "'" + literal + "'"
+	}
+	unquoted := strings.Trim(literal, "'\"")
 	if strings.HasPrefix(unquoted, "0000-00-00") {
 		return ""
 	}
@@ -260,7 +268,7 @@ func logAlterTableToSQL(alt *ddl.AlterTable) string {
 		if alt.Column.DefaultValue == nil || alt.Column.DefaultValue.Sql == "" {
 			return ""
 		}
-		def := cleanDefault("", alt.Column.DefaultValue.Sql) // ALTER 日志无类型信息，仅清洗零日期
+		def := cleanDefault("", alt.Column.DefaultValue.Sql) // SET DEFAULT 日志无列类型信息
 		if def == "" {
 			return ""
 		}
