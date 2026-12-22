@@ -94,14 +94,6 @@ func (c *Config) Validate(ctx context.Context) bool {
 		valid = false
 		hlog.Error(ctx, "数据库配置用户名为空")
 	}
-	if c.Password == nil || *c.Password == "" {
-		valid = false
-		hlog.Error(ctx, "数据库配置密码为空")
-	}
-	if c.DbName == nil || *c.DbName == "" {
-		valid = false
-		hlog.Error(ctx, "数据库配置数据库名称为空")
-	}
 	if c.Network == nil || *c.Network == "" {
 		valid = false
 		hlog.Error(ctx, "数据库配置网络类型为空")
