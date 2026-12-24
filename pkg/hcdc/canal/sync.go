@@ -102,8 +102,12 @@ func (c *Canal) updateReplicationDelay(timestamp uint32) {
 
 const alterTableIdent = "(?:`(?:[^`]|``)+`|[\\pL\\pN_$]+)"
 
-// 只匹配 MariaDB 表名后的 NOWAIT。它控制源库锁等待，不影响表结构。
-var alterTableNowait = regexp.MustCompile(`(?i)^(\s*ALTER\s+TABLE\s+(?:` + alterTableIdent + `\s*\.\s*)?` + alterTableIdent + `\s+)NOWAIT\s+`)
+// MariaDB 表名后的 NOWAIT 和 ALGORITHM=NOCOPY 只控制源库执行方式。
+// 仅匹配前置选项，避免改到列注释或默认值里的同名文本。
+const alterTablePrefix = `(?i)^(\s*ALTER\s+TABLE\s+(?:` + alterTableIdent + `\s*\.\s*)?` + alterTableIdent + `\s+)`
+
+var alterTableNowait = regexp.MustCompile(alterTablePrefix + `NOWAIT\s+`)
+var alterTableNoCopy = regexp.MustCompile(alterTablePrefix + `ALGORITHM(?:\s*=\s*|\s+)NOCOPY\b`)
 
 func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) error {
 	savePos := false
@@ -169,8 +173,13 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 	case *replication.QueryEvent:
 		query := string(e.Query)
 		stmts, _, err := c.parser.Parse(query, "", "")
-		if err != nil && alterTableNowait.MatchString(query) {
-			stmts, _, err = c.parser.Parse(alterTableNowait.ReplaceAllString(query, "${1}"), "", "")
+		if err != nil {
+			sql := alterTableNowait.ReplaceAllString(query, "${1}")
+			// 仅给解析器替换算法名，保留逗号及后续子句的语法校验。
+			sql = alterTableNoCopy.ReplaceAllString(sql, "${1}ALGORITHM=DEFAULT")
+			if sql != query {
+				stmts, _, err = c.parser.Parse(sql, "", "")
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("parse binlog DDL failed (schema=%s, pos=%v, gtid=%v, query=%q): %w", e.Schema, pos, e.GSet, query, err)
