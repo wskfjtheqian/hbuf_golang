@@ -51,6 +51,7 @@ func (c *Canal) runSyncBinlog(ctx1 context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer c.syncer.Close()
 
 	for {
 		ctx := hlog.WithContext(ctx1, "")
@@ -172,10 +173,7 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 			stmts, _, err = c.parser.Parse(alterTableNowait.ReplaceAllString(query, "${1}"), "", "")
 		}
 		if err != nil {
-			// The parser does not understand all syntax.
-			// For example, it won't parse [CREATE|DROP] TRIGGER statements.
-			hlog.Error(ctx, "error parsing query, will skip this event query %s err %v", query, err)
-			return nil
+			return fmt.Errorf("parse binlog DDL failed (schema=%s, pos=%v, gtid=%v, query=%q): %w", e.Schema, pos, e.GSet, query, err)
 		}
 		for _, stmt := range stmts {
 			switch stmt.(type) {
