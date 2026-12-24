@@ -1,6 +1,7 @@
 package canal
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -15,9 +16,10 @@ import (
 // 每个源实例可独立查询快照；第一个登记的实例为默认监控对象（Snapshot）。
 type Monitor struct {
 	// 启动时间与实例分层（实例指标惰性创建，map 只增不删）。
-	startedAt time.Time
-	mu        sync.RWMutex
-	instances map[InstanceId]*instanceMetrics
+	startedAt    time.Time
+	mu           sync.RWMutex
+	instances    map[InstanceId]*instanceMetrics
+	pendingFiles atomic.Int64 // 所有实例的待消费日志文件总数。
 
 	// 第一个登记的源实例：Snapshot 的默认对象。
 	firstSet atomic.Bool
@@ -51,9 +53,11 @@ type instanceMetrics struct {
 
 	// 日志扫描错误和待消费日志积压。
 	ScanErrors     atomic.Int64 // 日志文件解析失败次数
-	pendingFiles   atomic.Int64 // 待消费日志文件数（最近一次扫描）
-	pendingBytes   atomic.Int64 // 待消费日志字节数（最近一次扫描）
+	pendingFiles   atomic.Int64 // 待消费日志文件数
+	pendingBytes   atomic.Int64 // 待消费日志字节数
 	oldestFileNano atomic.Int64 // 最老待消费文件的落盘时间戳（文件名 UnixNano，0 表示无积压）
+	fileMu         sync.Mutex
+	fileTimes      []int64 // 按落盘时间排序，删除队首后可直接取得下一个最老文件。
 
 	// 最后一次采集或消费活动的时间（Unix 秒）。
 	lastActive atomic.Int64
@@ -130,6 +134,9 @@ func (m *Monitor) Remove(id InstanceId) {
 		return
 	}
 	m.mu.Lock()
+	if im := m.instances[id]; im != nil {
+		m.pendingFiles.Add(-im.pendingFiles.Load())
+	}
 	delete(m.instances, id)
 	m.mu.Unlock()
 	if m.firstSet.Load() && m.firstId.Load() == int64(id) {
@@ -143,6 +150,9 @@ func (m *Monitor) Reset(id InstanceId) {
 		return
 	}
 	m.mu.Lock()
+	if im := m.instances[id]; im != nil {
+		m.pendingFiles.Add(-im.pendingFiles.Load())
+	}
 	m.instances[id] = &instanceMetrics{}
 	m.mu.Unlock()
 }
@@ -205,9 +215,68 @@ func (m *Monitor) Backlog(id InstanceId, files, bytes int64, oldestUnixNano int6
 		return
 	}
 	im := m.ensure(id)
-	im.pendingFiles.Store(files)
+	im.fileMu.Lock()
+	defer im.fileMu.Unlock()
+	im.fileTimes = nil
+	old := im.pendingFiles.Swap(files)
+	m.pendingFiles.Add(files - old)
 	im.pendingBytes.Store(bytes)
 	im.oldestFileNano.Store(oldestUnixNano)
+}
+
+// LogFileAdded 登记初始化扫描到的存量文件。
+func (m *Monitor) LogFileAdded(id InstanceId, nano, size int64) {
+	im := m.ensure(id)
+	im.fileMu.Lock()
+	defer im.fileMu.Unlock()
+	m.addLogFile(im, nano, size)
+}
+
+func (m *Monitor) addLogFile(im *instanceMetrics, nano, size int64) {
+	n := len(im.fileTimes)
+	if n > 0 && nano <= im.fileTimes[n-1] {
+		var found bool
+		n, found = slices.BinarySearch(im.fileTimes, nano)
+		if found {
+			return // 初始化期间已由 Canal 登记。
+		}
+	}
+	im.fileTimes = slices.Insert(im.fileTimes, n, nano)
+	im.oldestFileNano.Store(im.fileTimes[0])
+	im.pendingBytes.Add(size)
+	im.pendingFiles.Add(1)
+	m.pendingFiles.Add(1)
+}
+
+// LogFileRemoved 仅在 Doris 成功删除日志后扣减。
+func (m *Monitor) LogFileRemoved(id InstanceId, nano, size int64) {
+	if m == nil {
+		return
+	}
+	im := m.ensure(id)
+	im.fileMu.Lock()
+	defer im.fileMu.Unlock()
+	if len(im.fileTimes) == 0 {
+		return
+	}
+	if im.fileTimes[0] != nano {
+		// 保留前面解析失败的文件，避免每次都搬移整个积压队列。
+		i, ok := slices.BinarySearch(im.fileTimes, nano)
+		if !ok {
+			return
+		}
+		copy(im.fileTimes[1:i+1], im.fileTimes[:i])
+	}
+	im.fileTimes = im.fileTimes[1:]
+	if len(im.fileTimes) == 0 {
+		im.fileTimes = nil
+		im.oldestFileNano.Store(0)
+	} else {
+		im.oldestFileNano.Store(im.fileTimes[0])
+	}
+	im.pendingBytes.Add(-size)
+	im.pendingFiles.Add(-1)
+	m.pendingFiles.Add(-1)
 }
 
 // ScanError 记录一次日志文件扫描/解析失败。
@@ -302,8 +371,8 @@ type Snapshot struct {
 	DropTable   int64 `json:"dropTable"`   // 删表次数
 
 	ScanErrors     int64 `json:"scanErrors"`     // 日志文件解析失败次数
-	PendingFiles   int64 `json:"pendingFiles"`   // 待消费日志文件数（最近一次扫描）
-	PendingBytes   int64 `json:"pendingBytes"`   // 待消费日志字节数（最近一次扫描）
+	PendingFiles   int64 `json:"pendingFiles"`   // 待消费日志文件数
+	PendingBytes   int64 `json:"pendingBytes"`   // 待消费日志字节数
 	PendingSeconds int64 `json:"pendingSeconds"` // 消费滞后秒数（最老待消费文件落盘时间 vs 当前，0 表示无积压）
 
 	LastActiveSeconds int64 `json:"lastActiveSeconds"` // 距离最后活跃的秒数，-1 表示尚无活动
@@ -397,6 +466,7 @@ func (m *Monitor) SnapshotTotal() Snapshot {
 	now := time.Now()
 	total := Snapshot{
 		UptimeSeconds:     int64(now.Sub(m.startedAt).Seconds()),
+		PendingFiles:      m.pendingFiles.Load(),
 		LastActiveSeconds: -1,
 	}
 	var uploadTotalMs int64
@@ -411,7 +481,6 @@ func (m *Monitor) SnapshotTotal() Snapshot {
 		total.ScanErrors += snap.ScanErrors
 		uploadTotalMs += uploadMs
 		total.UploadMaxMs = max(total.UploadMaxMs, snap.UploadMaxMs)
-		total.PendingFiles += snap.PendingFiles
 		total.PendingBytes += snap.PendingBytes
 		total.PendingSeconds = max(total.PendingSeconds, snap.PendingSeconds)
 		if snap.LastActiveSeconds >= 0 && (total.LastActiveSeconds < 0 || snap.LastActiveSeconds < total.LastActiveSeconds) {

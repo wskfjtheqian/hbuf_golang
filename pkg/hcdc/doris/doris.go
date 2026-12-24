@@ -90,7 +90,7 @@ type Doris struct {
 }
 
 // SetMonitor 挂载监控器（上传与 DDL 埋点），nil 关闭统计。
-// 原子指针存储：与消费和积压统计 goroutine 的读取无竞态，可在 SetConfig 之后调用。
+// 原子指针存储，与消费 goroutine 的读取无竞态，可在 SetConfig 之后调用。
 func (d *Doris) SetMonitor(m *canal.Monitor) {
 	d.monitor.Store(m)
 }
@@ -125,8 +125,6 @@ func (d *Doris) SetConfig(ctx context.Context, cfg *Config) error {
 	if err := d.CreateLogRecord(ctx); err != nil {
 		return err
 	}
-
-	go d.monitorBacklog(d.logDir, d.scanInterval)
 
 	err = d.ScanFile(ctx)
 	if err != nil {
@@ -304,22 +302,6 @@ func (d *Doris) loop() {
 	}
 }
 
-// monitorBacklog 独立于消费循环采样，避免整批上传完成前积压指标停留在旧值。
-func (d *Doris) monitorBacklog(logDir string, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for d.ctx.Err() == nil {
-		if err := d.refreshBacklog(logDir); err != nil {
-			hlog.Warn(d.ctx, "Failed to refresh log backlog: %v", err)
-		}
-		select {
-		case <-d.ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
 // minLogFileUnixNano 日志文件名时间戳下限（2000-01-01T00:00:00Z 的 UnixNano）。
 // 文件名 {unixnano}_{instanceId} 的时间戳部分必须不小于该值：任何 2000 年后的
 // 正常日志都满足；旧格式 {instanceId}_{unixnano} 的首段是实例 ID（数值远小于
@@ -346,22 +328,21 @@ func parseLogFileName(name string) (canal.InstanceId, int64, error) {
 	return canal.InstanceId(id), nano, nil
 }
 
-// refreshBacklog 统计日志目录中按实例聚合的待处理文件积压（文件数/字节数与最老
-// 文件落盘时间戳），供监控端计算采集到消费的滞后。每次扫描清零没有待处理文件的实例。
-func (d *Doris) refreshBacklog(logDir string) error {
+// InitBacklog 只在 Engine 配置日志目录时统计存量，之后由文件落盘和删除更新。
+func (d *Doris) InitBacklog(logDir string) error {
+	d.scanLock.Lock()
+	defer d.scanLock.Unlock()
 	m := d.getMonitor()
 	if m == nil {
 		return nil
+	}
+	for _, id := range m.InstanceIds() {
+		m.Backlog(id, 0, 0, 0)
 	}
 	entries, err := os.ReadDir(logDir)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	type backlogStat struct {
-		files, bytes int64
-		oldestNano   int64
-	}
-	stats := make(map[canal.InstanceId]*backlogStat)
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
 			continue
@@ -372,7 +353,6 @@ func (d *Doris) refreshBacklog(logDir string) error {
 		}
 		info, err := os.Stat(filepath.Join(logDir, entry.Name()))
 		if os.IsNotExist(err) {
-			// 消费循环可能已删除目录列表中的文件。
 			continue
 		}
 		if err != nil {
@@ -381,24 +361,7 @@ func (d *Doris) refreshBacklog(logDir string) error {
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		st := stats[instanceId]
-		if st == nil {
-			st = &backlogStat{}
-			stats[instanceId] = st
-		}
-		st.files++
-		st.bytes += info.Size()
-		if nano > 0 && (st.oldestNano == 0 || nano < st.oldestNano) {
-			st.oldestNano = nano
-		}
-	}
-	for _, id := range m.InstanceIds() {
-		if _, pending := stats[id]; !pending {
-			m.Backlog(id, 0, 0, 0)
-		}
-	}
-	for id, st := range stats {
-		m.Backlog(id, st.files, st.bytes, st.oldestNano)
+		m.LogFileAdded(instanceId, nano, info.Size())
 	}
 	return nil
 }
@@ -421,7 +384,7 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 	for _, path := range files {
 		name := filepath.Base(path)
 		// 文件名携带写入方实例 ID 与落盘时间戳，用于位点/快照归属与积压统计。
-		instanceId, _, err := parseLogFileName(name)
+		instanceId, nano, err := parseLogFileName(name)
 		if err != nil {
 			hlog.Error(withContext, "scan file %s: parse instance id: %v", name, err)
 			continue
@@ -465,6 +428,7 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 				if err := os.Remove(path); err != nil {
 					return herror.Wrap(err)
 				}
+				d.getMonitor().LogFileRemoved(instanceId, nano, int64(len(data)))
 				hlog.Info(withContext, "scan file %s already consumed, removed", name)
 				continue
 			}
@@ -495,6 +459,7 @@ func (d *Doris) ScanFile(withContext context.Context) error {
 		if err := os.Remove(path); err != nil {
 			return herror.Wrap(err)
 		}
+		d.getMonitor().LogFileRemoved(instanceId, nano, int64(len(data)))
 		// 消费成功后推进已消费位点（文件内最后一行 PosSynced 的 GTID）。
 		d.consumedPosition[instanceId] = d.position[instanceId]
 		hlog.Info(withContext, "scan file %s consumed and removed", name)

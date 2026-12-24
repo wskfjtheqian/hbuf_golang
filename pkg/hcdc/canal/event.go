@@ -332,13 +332,24 @@ func (h *LogEvent) flush() error {
 	// 文件名以落盘时间戳为前缀（{unixnano}_{instanceId}）：消费端按字典序扫描时，
 	// 同一时间段内不同源实例的日志交错消费，避免单个实例日志量大时饿死其他实例。
 	// 先写 .temp，消费端只识别 .log，不会读到写入一半的文件，写入完成后原子改名。
-	name := strconv.FormatInt(time.Now().UnixNano(), 10) + "_" + strconv.FormatInt(int64(h.instanceId), 10)
+	nano := time.Now().UnixNano()
+	name := strconv.FormatInt(nano, 10) + "_" + strconv.FormatInt(int64(h.instanceId), 10)
 	tempPath := filepath.Join(h.LogDir, name+".temp")
 	if err := os.WriteFile(tempPath, data, 0644); err != nil {
 		return err
 	}
+	// 日志一旦改名就可能被 Doris 删除，登记和扣减按实例互斥。
+	var im *instanceMetrics
+	if h.monitor != nil {
+		im = h.monitor.ensure(h.instanceId)
+		im.fileMu.Lock()
+		defer im.fileMu.Unlock()
+	}
 	if err := os.Rename(tempPath, filepath.Join(h.LogDir, name+".log")); err != nil {
 		return err
+	}
+	if im != nil {
+		h.monitor.addLogFile(im, nano, int64(len(data)))
 	}
 	h.logFile = &ddl.File{Rows: make([]ddl.Row, 0)}
 	h.fileStartGtid = ""

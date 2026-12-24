@@ -206,6 +206,10 @@ func (e *Engine) SetConfig(ctx context.Context, cfg *Config) error {
 	dorisConfig.ScanInterval = logInterval
 
 	e.doris.SetMonitor(e.monitor)
+	// Doris.SetConfig 会立即消费已有日志，须先统计存量。
+	if err := e.doris.InitBacklog(logDir); err != nil {
+		hlog.Warn(ctx, "Failed to initialize log backlog: %v", err)
+	}
 	if err := e.doris.SetConfig(ctx, &dorisConfig); err != nil {
 		return err
 	}
