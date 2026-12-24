@@ -243,10 +243,15 @@ func cleanDefault(typ, def string) string {
 func logAlterTableToSQL(alt *ddl.AlterTable) string {
 	switch alt.Action {
 	case ddl.AlterActionAddColumn:
-		if alt.Column.Name == "" {
+		col := alt.Column
+		if col.Name == "" {
 			return ""
 		}
-		return "ADD COLUMN " + logColumnToDefinition(&alt.Column)
+		// Doris 新增非空列需要默认值，历史行按 MariaDB 的 TEXT 行为填空串。
+		if typ, _ := logColumnToDorisType(&col); typ == "STRING" && col.Nullable != nil && !*col.Nullable && col.DefaultValue == nil {
+			col.DefaultValue = &ddl.ColumnDefault{Sql: "''"}
+		}
+		return "ADD COLUMN " + logColumnToDefinition(&col)
 	case ddl.AlterActionDropColumn:
 		if alt.Column.Name == "" {
 			return ""
