@@ -3,6 +3,7 @@ package canal
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/mysql"
@@ -98,6 +99,11 @@ func (c *Canal) updateReplicationDelay(timestamp uint32) {
 	}
 }
 
+const alterTableIdent = "(?:`(?:[^`]|``)+`|[\\pL\\pN_$]+)"
+
+// 只匹配 MariaDB 表名后的 NOWAIT。它控制源库锁等待，不影响表结构。
+var alterTableNowait = regexp.MustCompile(`(?i)^(\s*ALTER\s+TABLE\s+(?:` + alterTableIdent + `\s*\.\s*)?` + alterTableIdent + `\s+)NOWAIT\s+`)
+
 func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) error {
 	savePos := false
 	force := false
@@ -160,11 +166,15 @@ func (c *Canal) handleEvent(ctx context.Context, ev *replication.BinlogEvent) er
 			return herror.Wrap(err)
 		}
 	case *replication.QueryEvent:
-		stmts, _, err := c.parser.Parse(string(e.Query), "", "")
+		query := string(e.Query)
+		stmts, _, err := c.parser.Parse(query, "", "")
+		if err != nil && alterTableNowait.MatchString(query) {
+			stmts, _, err = c.parser.Parse(alterTableNowait.ReplaceAllString(query, "${1}"), "", "")
+		}
 		if err != nil {
 			// The parser does not understand all syntax.
 			// For example, it won't parse [CREATE|DROP] TRIGGER statements.
-			hlog.Error(ctx, "error parsing query, will skip this event query %s err %v", string(e.Query), err)
+			hlog.Error(ctx, "error parsing query, will skip this event query %s err %v", query, err)
 			return nil
 		}
 		for _, stmt := range stmts {
