@@ -21,7 +21,7 @@ import (
 	"time"
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hbuf"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/canal"
@@ -624,7 +624,8 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			// 列集合比对：一致说明已应用（幂等跳过），仅刷新快照不重复执行。
 			applied := row.AlterTable.CreateSql != "" && d.alterApplied(ctx, row.SchemaName, row.AlterTable.TableName, row.AlterTable.CreateSql)
 			if !applied {
-				if err := d.exec(ctx, "ALTER TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.AlterTable.TableName+"` "+sql); err != nil {
+				if err := d.exec(ctx, "ALTER TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.AlterTable.TableName+"` "+sql); err != nil &&
+					!errors.Is(err, &mysql.MySQLError{Number: 1105}) {
 					d.recordDDLError(instanceId)
 					return true, err
 				}
