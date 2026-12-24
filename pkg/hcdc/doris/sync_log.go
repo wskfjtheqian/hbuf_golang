@@ -87,25 +87,50 @@ func logColumnToDorisType(col *ddl.Column) (string, string) {
 	}
 }
 
-// logColumnToDefinition 还原 Doris 列定义（NULL 属性、DEFAULT、COMMENT），
-// 拼接方式对齐 hcdc createTable 的列输出。BITMAP 聚合类型不允许 NULL，
-// 强制 NOT NULL 并追加提示注释（与 hcdc ToDorisTable 一致）。
-func logColumnToDefinition(col *ddl.Column) string {
+// logColumnToDefinition 只在建表和新增列时补默认值，MODIFY 保留原定义。
+func logColumnToDefinition(col *ddl.Column, newColumn bool) string {
 	typ, args := logColumnToDorisType(col)
+	notNull := typ == "BITMAP" || (col.Nullable != nil && !*col.Nullable)
+	var def string
+	if col.DefaultValue != nil && col.DefaultValue.Sql != "" {
+		if !dorisNoDefaultTypes[typ] {
+			def = cleanDefault(typ, col.DefaultValue.Sql)
+		}
+	} else if newColumn && notNull {
+		switch typ {
+		case "TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "DECIMALV3":
+			def = "'0'"
+		case "STRING", "VARCHAR":
+			def = "''"
+			if col.Args.TypeCode == pmysql.TypeEnum && len(col.EnumValues) > 0 {
+				// MariaDB 默认取首项。Doris 3.0 建表时用双引号避免单引号截断枚举值。
+				def = strconv.Quote(col.EnumValues[0])
+			}
+		case "DATEV2":
+			// 与 canal.valueToString 对零日期的转换保持一致。
+			def = "'1970-01-01'"
+		case "DATETIMEV2":
+			def = "'1970-01-01 00:00:00'"
+		case "TIME":
+			def = "'00:00:00'"
+		case "JSON", "VARIANT":
+			// Doris 只允许 NULL 默认值，历史行按 NULL 填充。
+			notNull = false
+		}
+	}
+
 	var s strings.Builder
 	s.WriteString("`")
 	s.WriteString(col.Name)
 	s.WriteString("` ")
 	s.WriteString(typ)
 	s.WriteString(args)
-	if typ == "BITMAP" || (col.Nullable != nil && !*col.Nullable) {
+	if notNull {
 		s.WriteString(" NOT NULL")
 	}
-	if col.DefaultValue != nil && col.DefaultValue.Sql != "" && !dorisNoDefaultTypes[typ] {
-		if def := cleanDefault(typ, col.DefaultValue.Sql); def != "" {
-			s.WriteString(" DEFAULT ")
-			s.WriteString(def)
-		}
+	if def != "" {
+		s.WriteString(" DEFAULT ")
+		s.WriteString(def)
 	}
 	comment := col.Comment
 	if typ == "BITMAP" {
@@ -140,7 +165,7 @@ func logCreateTableToSQL(schema string, create *ddl.Table, repNum int) string {
 	columns := reorderKeyColumns(create.Columns, keys)
 	for i := range columns {
 		s.WriteString(" ")
-		s.WriteString(logColumnToDefinition(&columns[i]))
+		s.WriteString(logColumnToDefinition(&columns[i], true))
 		if i < len(columns)-1 {
 			s.WriteString(",")
 		}
@@ -243,15 +268,10 @@ func cleanDefault(typ, def string) string {
 func logAlterTableToSQL(alt *ddl.AlterTable) string {
 	switch alt.Action {
 	case ddl.AlterActionAddColumn:
-		col := alt.Column
-		if col.Name == "" {
+		if alt.Column.Name == "" {
 			return ""
 		}
-		// Doris 新增非空列需要默认值，历史行按 MariaDB 的 TEXT 行为填空串。
-		if typ, _ := logColumnToDorisType(&col); typ == "STRING" && col.Nullable != nil && !*col.Nullable && col.DefaultValue == nil {
-			col.DefaultValue = &ddl.ColumnDefault{Sql: "''"}
-		}
-		return "ADD COLUMN " + logColumnToDefinition(&col)
+		return "ADD COLUMN " + logColumnToDefinition(&alt.Column, true)
 	case ddl.AlterActionDropColumn:
 		if alt.Column.Name == "" {
 			return ""
@@ -261,7 +281,7 @@ func logAlterTableToSQL(alt *ddl.AlterTable) string {
 		if alt.Column.Name == "" {
 			return ""
 		}
-		return "MODIFY COLUMN " + logColumnToDefinition(&alt.Column)
+		return "MODIFY COLUMN " + logColumnToDefinition(&alt.Column, false)
 	case ddl.AlterActionRenameColumn:
 		if alt.OldName == nil || alt.NewName == nil {
 			return ""
