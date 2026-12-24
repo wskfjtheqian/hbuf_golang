@@ -21,7 +21,6 @@ import (
 	"time"
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
-	"github.com/go-sql-driver/mysql"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hbuf"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/canal"
@@ -557,7 +556,8 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 		if num > 3 {
 			num = 3
 		}
-		return d.retry(ctx, func(ctx context.Context) (bool, error) {
+
+		r, err := d.retry(ctx, func(ctx context.Context) (bool, error) {
 			if err := d.exec(ctx, logCreateTableToSQL(d.targetSchema(row.SchemaName), row.CreateTable, num)); err != nil {
 				d.recordDDLError(instanceId)
 				return true, err
@@ -570,6 +570,11 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			}
 			return true, d.SaveLogTable(ctx, instanceId, canal.SchemaName(row.SchemaName), canal.TableName(row.CreateTable.Name), pos, row.CreateTable.CreateSql)
 		})
+		if err != nil {
+			return false, err
+		}
+
+		return r, d.WaitSchemaChangeComplete(ctx, canal.SchemaName(d.targetSchema(row.SchemaName)), canal.TableName(row.CreateTable.Name))
 	case ddl.ActionAlterTable:
 		err := d.flushRows(ctx, instanceId)
 		if err != nil {
@@ -583,17 +588,11 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			// Doris 不支持的动作（DROP PRIMARY KEY/索引重命名/可见性/分区类）直接跳过。
 			return true, nil
 		}
-		return d.retry(ctx, func(ctx context.Context) (bool, error) {
-			// 从旧位点恢复时，位点之前已执行的 DDL 会被重放，重复执行 ALTER 会报
-			// 列已存在/已删除错误。日志携带 ALTER 后的完整建表 SQL，先与目标表现有
-			// 列集合比对：一致说明已应用（幂等跳过），仅刷新快照不重复执行。
-			applied := row.AlterTable.CreateSql != "" && d.alterApplied(ctx, row.SchemaName, row.AlterTable.TableName, row.AlterTable.CreateSql)
-			if !applied {
-				if err := d.exec(ctx, "ALTER TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.AlterTable.TableName+"` "+sql); err != nil &&
-					!errors.Is(err, &mysql.MySQLError{Number: 1105}) {
-					d.recordDDLError(instanceId)
-					return true, err
-				}
+		r, err := d.retry(ctx, func(ctx context.Context) (bool, error) {
+			if err := d.exec(ctx, "ALTER TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.AlterTable.TableName+"` "+sql); err != nil &&
+				!d.isAlterReplay(ctx, row.SchemaName, row.AlterTable, err) {
+				d.recordDDLError(instanceId)
+				return true, err
 			}
 			d.recordDDL(instanceId, row.Action)
 			// 协议携带 ALTER 后的完整建表 SQL 时更新表结构快照（重启后按位点恢复）。
@@ -606,6 +605,10 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			}
 			return true, nil
 		})
+		if err != nil {
+			return false, err
+		}
+		return r, d.WaitSchemaChangeComplete(ctx, canal.SchemaName(d.targetSchema(row.SchemaName)), canal.TableName(row.AlterTable.TableName))
 	case ddl.ActionDropTable:
 		err := d.flushRows(ctx, instanceId)
 		if err != nil {
@@ -614,7 +617,7 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 		if row.DropTable == nil {
 			return true, nil
 		}
-		return d.retry(ctx, func(ctx context.Context) (bool, error) {
+		r, err := d.retry(ctx, func(ctx context.Context) (bool, error) {
 			if err := d.exec(ctx, "DROP TABLE IF EXISTS `"+d.targetSchema(row.SchemaName)+"`.`"+row.DropTable.TableName+"`"); err != nil {
 				d.recordDDLError(instanceId)
 				return true, err
@@ -622,6 +625,10 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			d.recordDDL(instanceId, row.Action)
 			return true, nil
 		})
+		if err != nil {
+			return false, err
+		}
+		return r, d.WaitSchemaChangeComplete(ctx, canal.SchemaName(d.targetSchema(row.SchemaName)), canal.TableName(row.DropTable.TableName))
 	case ddl.ActionRenameTable:
 		err := d.flushRows(ctx, instanceId)
 		if err != nil {
@@ -630,14 +637,19 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 		if row.RenameTable == nil {
 			return true, nil
 		}
-		return d.retry(ctx, func(ctx context.Context) (bool, error) {
-			if err := d.exec(ctx, "ALTER TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.RenameTable.OldTableName+"` RENAME `"+row.RenameTable.NewTableName+"`"); err != nil {
+		r, err := d.retry(ctx, func(ctx context.Context) (bool, error) {
+			if err := d.exec(ctx, "ALTER TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.RenameTable.OldTableName+"` RENAME `"+row.RenameTable.NewTableName+"`"); err != nil &&
+				!d.isRenameReplay(ctx, row.SchemaName, row.RenameTable, err) {
 				d.recordDDLError(instanceId)
 				return true, err
 			}
 			d.recordDDL(instanceId, row.Action)
 			return true, nil
 		})
+		if err != nil {
+			return false, err
+		}
+		return r, d.WaitSchemaChangeComplete(ctx, canal.SchemaName(d.targetSchema(row.SchemaName)), canal.TableName(row.RenameTable.NewTableName))
 	case ddl.ActionTruncate:
 		err := d.flushRows(ctx, instanceId)
 		if err != nil {
@@ -646,7 +658,7 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 		if row.Truncate == nil {
 			return true, nil
 		}
-		return d.retry(ctx, func(ctx context.Context) (bool, error) {
+		r, err := d.retry(ctx, func(ctx context.Context) (bool, error) {
 			if err := d.exec(ctx, "TRUNCATE TABLE `"+d.targetSchema(row.SchemaName)+"`.`"+row.Truncate.TableName+"`"); err != nil {
 				d.recordDDLError(instanceId)
 				return true, err
@@ -654,6 +666,10 @@ func (d *Doris) onLogRow(ctx context.Context, instanceId canal.InstanceId, row *
 			d.recordDDL(instanceId, row.Action)
 			return true, nil
 		})
+		if err != nil {
+			return false, err
+		}
+		return r, d.WaitSchemaChangeComplete(ctx, canal.SchemaName(d.targetSchema(row.SchemaName)), canal.TableName(row.Truncate.TableName))
 	default:
 		return false, nil
 	}

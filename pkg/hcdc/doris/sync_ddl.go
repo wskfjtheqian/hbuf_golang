@@ -3,11 +3,13 @@ package doris
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/canal"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hcdc/ddl"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
@@ -41,59 +43,64 @@ func (d *Doris) GetPartitionType(ctx context.Context, schema canal.SchemaName, t
 	})
 }
 
-// alterApplied 判断日志中的 ALTER 是否已应用到目标表：解析 ALTER 后的完整建表
-// SQL 得到列名集合，与目标表 information_schema 的实际列集合比对，一致视为已应用。
-// 只比较列集合（不比较顺序与类型）：Doris 的 ALTER ADD COLUMN 不支持位置（追加
-// 末尾）且唯一键模型会重排 key 列，顺序不可作为依据；MODIFY 等不改变列集合的
-// 动作归为已应用（重复执行亦无副作用）。隐藏列（__ 前缀）不计入比对。
-// 解析/查询失败返回 false（保守照常执行）。
-func (d *Doris) alterApplied(ctx context.Context, srcSchema, table, createSql string) bool {
-	stmts, _, err := d.parser.Parse(createSql, "", "")
-	if err != nil {
+// isAlterReplay 只接受与当前操作和对象匹配的 Doris 重放错误。
+func (d *Doris) isAlterReplay(ctx context.Context, schema string, alt *ddl.AlterTable, err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1105 {
 		return false
 	}
-	create := canal.ParseCreateTable(stmts)
-	if create == nil {
-		return false
-	}
-	want := make(map[string]struct{}, len(create.Columns))
-	for _, col := range create.Columns {
-		want[strings.ToLower(col.Name)] = struct{}{}
-	}
-	db := d.db.Load()
-	if db == nil {
-		return false
-	}
-	rows, err := db.QueryContext(ctx,
-		"SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ?",
-		d.targetSchema(srcSchema), table)
-	if err != nil {
-		return false
-	}
-	defer rows.Close()
-	got := make(map[string]struct{}, len(want))
-	for rows.Next() {
+	msg := strings.TrimSpace(strings.TrimPrefix(mysqlErr.Message, "errCode = 2, detailMessage ="))
+	switch alt.Action {
+	case ddl.AlterActionModifyColumn:
+		return strings.EqualFold(msg, "Nothing is changed. please check your alter stmt.") ||
+			strings.EqualFold(msg, "Nothing is changed.")
+	case ddl.AlterActionAddColumn:
+		return strings.EqualFold(msg, "Can not add column which already exists in base table: "+alt.Column.Name)
+	case ddl.AlterActionDropColumn:
+		return strings.EqualFold(msg, "Column does not exists: "+alt.Column.Name)
+	case ddl.AlterActionDropIndex:
+		return alt.OldName != nil && strings.EqualFold(msg, "index "+*alt.OldName+" does not exist")
+	case ddl.AlterActionRenameColumn:
+		if alt.OldName == nil || alt.NewName == nil || !strings.EqualFold(msg, "Column name["+*alt.NewName+"] is already used") {
+			return false
+		}
+		// 新旧列同时存在也会报重名。仅在只剩新列时视为重放。
+		db := d.db.Load()
+		if db == nil || strings.EqualFold(*alt.OldName, *alt.NewName) {
+			return false
+		}
+		rows, err := db.QueryContext(ctx, `SELECT column_name FROM information_schema.columns
+			WHERE table_schema = ? AND table_name = ? AND LOWER(column_name) IN (LOWER(?), LOWER(?))`,
+			d.targetSchema(schema), alt.TableName, *alt.OldName, *alt.NewName)
+		if err != nil {
+			return false
+		}
+		defer rows.Close()
 		var name string
-		if err := rows.Scan(&name); err != nil {
+		if !rows.Next() || rows.Scan(&name) != nil || !strings.EqualFold(name, *alt.NewName) {
 			return false
 		}
-		if strings.HasPrefix(name, "__") {
-			continue // Doris 内部隐藏列（如 __DORIS_DELETE_SIGN__）不计入比对。
-		}
-		got[strings.ToLower(name)] = struct{}{}
+		return !rows.Next() && rows.Err() == nil
 	}
-	if err := rows.Err(); err != nil {
+	return false
+}
+
+// 重命名成功后等待失败，重放会报旧表不存在。仅在新表已存在时继续等待。
+func (d *Doris) isRenameReplay(ctx context.Context, schema string, rename *ddl.RenameTable, err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1051 {
 		return false
 	}
-	if len(got) != len(want) {
+	msg := strings.TrimSpace(strings.TrimPrefix(mysqlErr.Message, "errCode = 2, detailMessage ="))
+	db := d.db.Load()
+	if db == nil || msg != "Unknown table '"+rename.OldTableName+"'" {
 		return false
 	}
-	for name := range got {
-		if _, ok := want[name]; !ok {
-			return false
-		}
-	}
-	return true
+	var name string
+	err = db.QueryRowContext(ctx, `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+		WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND TABLE_TYPE = 'BASE TABLE'`,
+		d.targetSchema(schema), rename.NewTableName).Scan(&name)
+	return err == nil && name == rename.NewTableName
 }
 
 // CreateLogRecord 创建 CDC 记录表。
