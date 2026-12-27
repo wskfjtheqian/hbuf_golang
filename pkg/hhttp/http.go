@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
@@ -35,10 +36,10 @@ func WithListenConfig(lc net.ListenConfig) Option {
 
 type Http struct {
 	mux         http.ServeMux
-	mu          sync.Mutex
+	mu          sync.Mutex // 串行切换服务与监听器，读取生效配置无需加锁
 	http        *http.Server
 	listener    net.Listener
-	config      *Config
+	config      atomic.Pointer[Config]
 	lc          net.ListenConfig
 	isInit      bool
 	closed      bool
@@ -69,9 +70,7 @@ func NewHttp(options ...Option) *Http {
 }
 
 func (a *Http) IsOpen() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return !a.closed && a.http != nil
+	return a.config.Load() != nil
 }
 
 func (a *Http) Init(ctx context.Context) {
@@ -82,7 +81,7 @@ func (a *Http) Init(ctx context.Context) {
 	}
 	a.isInit = true
 	if a.http != nil {
-		go a.serve(ctx, a.http, a.listener, a.config)
+		go a.serve(ctx, a.http, a.listener, a.config.Load())
 	}
 }
 
@@ -101,7 +100,7 @@ func (a *Http) SetConfig(ctx context.Context, conf *Config) error {
 	if a.closed {
 		return http.ErrServerClosed
 	}
-	if a.config.Equal(conf) {
+	if a.config.Load().Equal(conf) {
 		return nil
 	}
 
@@ -121,12 +120,13 @@ func (a *Http) SetConfig(ctx context.Context, conf *Config) error {
 		a.http = nil
 		hlog.Info(ctx, "close old http connection")
 	}
-	a.config, a.listener = conf, listener
+	a.listener = listener
 	if conf != nil {
 		a.http = &http.Server{Handler: a}
-		if a.isInit {
-			go a.serve(ctx, a.http, listener, conf)
-		}
+	}
+	a.config.Store(conf)
+	if a.isInit && a.http != nil {
+		go a.serve(ctx, a.http, listener, conf)
 	}
 	return nil
 }
@@ -284,6 +284,7 @@ func (a *Http) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 func (a *Http) Shutdown(ctx context.Context) error {
 	a.mu.Lock()
 	a.closed = true
+	a.config.Store(nil)
 	h, listener := a.http, a.listener
 	a.mu.Unlock()
 	if h == nil {
