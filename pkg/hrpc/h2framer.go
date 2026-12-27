@@ -143,12 +143,16 @@ func (t *H2FramerTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	_ = req.Body.Close()
 
+	// 选取连接和登记流必须与回收互斥，避免流尚未登记时被判为空闲。
+	t.mu.Lock()
 	cc, err := t.getConn(ctx, req.URL)
 	if err != nil {
+		t.mu.Unlock()
 		return nil, err
 	}
-
 	st := cc.newStream(req, body)
+	t.mu.Unlock()
+	st.headerFrag = encodeRequestHeaders(req)
 	cc.queue.push(&writeItem{st: st})
 
 	select {
@@ -159,9 +163,7 @@ func (t *H2FramerTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		st.fail(ctx.Err())
 		return nil, ctx.Err()
 	case <-cc.done:
-		if !st.finished.Load() {
-			return nil, cc.connErr()
-		}
+		st.fail(cc.connErr())
 	}
 
 	st.mu.Lock()
@@ -184,23 +186,24 @@ func (t *H2FramerTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return resp, nil
 }
 
-// CloseIdleConnections 关闭当前空闲连接。
+// CloseIdleConnections 停止复用旧连接，最后一条流结束后再关闭。
 func (t *H2FramerTransport) CloseIdleConnections() {
 	t.mu.Lock()
 	cc := t.conn
 	t.conn = nil
 	t.mu.Unlock()
 	if cc != nil {
-		cc.shutdown(errors.New("hrpc: idle connections closed"))
+		cc.draining.Store(true)
+		if cc.active.Load() == 0 {
+			cc.shutdown(net.ErrClosed)
+		}
 	}
 }
 
-// getConn 返回可复用的连接,空闲超时或已关闭时重建。
+// getConn 调用方持有 t.mu。返回可复用的连接,空闲超时或已关闭时重建。
 // 拨号在锁内完成(singleflight):并发请求同时 miss 时只有一个执行 dial,
 // 其余复用新连接,避免拨号风暴与胜者替换的浪费。
 func (t *H2FramerTransport) getConn(ctx context.Context, u *url.URL) (*h2ClientConn, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	cc := t.conn
 	if cc != nil {
 		select {
@@ -267,6 +270,8 @@ type h2ClientConn struct {
 	readFramer *http2.Framer
 	streams    sync.Map
 	nextStream atomic.Uint32
+	active     atomic.Int64
+	draining   atomic.Bool
 
 	peerMaxFrame   atomic.Uint32
 	peerInitialWin atomic.Int32
@@ -339,18 +344,17 @@ func (cc *h2ClientConn) stream(id uint32) (*clientStream, bool) {
 // caller 编码 header,写协程只做帧序列化),提交路径只做原子分配与入队,
 // 保证高并发下队列快速积累。
 func (cc *h2ClientConn) newStream(req *http.Request, body []byte) *clientStream {
+	cc.active.Add(1)
 	id := cc.nextStream.Add(2) - 1 // 客户端流 ID 为奇数:1,3,5...
 	st := &clientStream{
-		id:         id,
-		cc:         cc,
-		req:        req,
-		body:       body,
-		headerFrag: encodeRequestHeaders(req),
-		endStream:  true,
-		headDone:   make(chan struct{}),
-		finishCh:   make(chan struct{}),
-		chunks:     make(chan []byte, 64),
-		errCh:      make(chan error, 1),
+		id:        id,
+		cc:        cc,
+		req:       req,
+		body:      body,
+		endStream: true,
+		headDone:  make(chan struct{}),
+		finishCh:  make(chan struct{}),
+		chunks:    make(chan []byte, 64),
 	}
 	st.sendWin.Store(cc.peerInitialWin.Load())
 	cc.streams.Store(id, st)
@@ -422,7 +426,6 @@ func (cc *h2ClientConn) failAll() {
 	cc.streams.Range(func(_, v any) bool {
 		st := v.(*clientStream)
 		st.fail(cc.connErr())
-		st.finish()
 		return true
 	})
 }
@@ -503,7 +506,6 @@ func (cc *h2ClientConn) readLoop() {
 		case *http2.RSTStreamFrame:
 			if st, ok := cc.stream(f.StreamID); ok {
 				st.fail(http2.StreamError{StreamID: f.StreamID, Code: f.ErrCode})
-				st.finish()
 			}
 		case *http2.GoAwayFrame:
 			cc.shutdown(fmt.Errorf("hrpc: server sent GOAWAY: %v", f.ErrCode))
@@ -778,6 +780,9 @@ func (cc *h2ClientConn) absorb(window *time.Duration, hasStream bool) bool {
 func (cc *h2ClientConn) writeData(fr *http2.Framer, st *clientStream) bool {
 	maxFrame := int32(cc.peerMaxFrame.Load())
 	for st.bodyOff < len(st.body) {
+		if st.finished.Load() && st.respErr != nil {
+			return false
+		}
 		n := int32(len(st.body) - st.bodyOff)
 		if n > maxFrame {
 			n = maxFrame
@@ -846,7 +851,6 @@ type clientStream struct {
 
 	headOnce   sync.Once
 	headDone   chan struct{}
-	failOnce   sync.Once
 	finishOnce sync.Once
 	finishCh   chan struct{}
 
@@ -856,7 +860,6 @@ type clientStream struct {
 	respErr error
 
 	chunks chan []byte
-	errCh  chan error
 	cur    []byte
 
 	headerFrag []byte // 调用方预编码的 HPACK 头块
@@ -864,33 +867,44 @@ type clientStream struct {
 
 // fail 以错误终结流:唤醒等待头部的 RoundTrip 与等待数据的 Body 读者。
 func (st *clientStream) fail(err error) {
-	st.failOnce.Do(func() {
+	st.finishOnce.Do(func() {
+		if err == io.EOF {
+			// 未收到 END_STREAM 就断连，不能把截断的响应当作正常结束。
+			err = io.ErrUnexpectedEOF
+		}
 		st.mu.Lock()
 		st.respErr = err
 		st.mu.Unlock()
-		select {
-		case st.errCh <- err:
-		default:
-		}
+		st.headOnce.Do(func() { close(st.headDone) })
+		st.end()
+		st.cc.queue.notify() // 唤醒等待流控窗口的写协程，丢弃已失败的请求。
 	})
-	st.headOnce.Do(func() { close(st.headDone) })
 }
 
-// finish 正常终结流:关闭数据通道并从连接中移除。仅读协程调用。
+// finish 收到 END_STREAM 后正常终结流。
 func (st *clientStream) finish() {
-	st.finishOnce.Do(func() {
-		st.finished.Store(true)
-		close(st.chunks)
-		close(st.finishCh)
-		st.cc.streams.Delete(st.id)
-	})
+	st.finishOnce.Do(st.end)
+}
+
+// end 仅关闭结束通知，避免与读协程并发投递 chunks。
+func (st *clientStream) end() {
+	st.finished.Store(true)
+	st.cc.streams.Delete(st.id)
+	close(st.finishCh)
+	if st.cc.active.Add(-1) == 0 && st.cc.draining.Load() {
+		st.cc.shutdown(net.ErrClosed)
+	}
 }
 
 // deliver 投递响应数据块,连接关闭时退出。
 func (st *clientStream) deliver(chunk []byte) {
+	if st.finished.Load() {
+		return
+	}
 	select {
 	case st.chunks <- chunk:
 	case <-st.cc.done:
+		st.fail(st.cc.connErr())
 	case <-st.finishCh:
 	}
 }
@@ -902,28 +916,27 @@ type framerBody struct {
 
 func (b *framerBody) Read(p []byte) (int, error) {
 	st := b.st
-	for {
-		if len(st.cur) > 0 {
-			n := copy(p, st.cur)
-			st.cur = st.cur[n:]
-			return n, nil
+	for len(st.cur) == 0 {
+		if st.finished.Load() {
+			if st.respErr != nil {
+				return 0, st.respErr
+			}
+			// 正常结束后不再有新数据，先读完缓存再返回 EOF。
+			select {
+			case st.cur = <-st.chunks:
+			default:
+				return 0, io.EOF
+			}
+			continue
 		}
 		select {
-		// 连接关闭时已完成的流可能还有缓存数据，未完成的流由 failAll 通知。
-		case chunk, ok := <-st.chunks:
-			if !ok {
-				select {
-				case err := <-st.errCh:
-					return 0, err
-				default:
-					return 0, io.EOF
-				}
-			}
-			st.cur = chunk
-		case err := <-st.errCh:
-			return 0, err
+		case st.cur = <-st.chunks:
+		case <-st.finishCh:
 		}
 	}
+	n := copy(p, st.cur)
+	st.cur = st.cur[n:]
+	return n, nil
 }
 
 // Close 提前关闭响应体:发 RST_STREAM 通知服务端停止发送。

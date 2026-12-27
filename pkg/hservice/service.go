@@ -115,6 +115,12 @@ type client struct {
 	index    atomic.Int32
 }
 
+// 同一地址的服务复用 RPC 客户端，最后一条路由移除时释放连接池。
+type remoteClient struct {
+	rpc  *hrpc.Client
+	http *hrpc.HttpClient
+}
+
 type Option func(*Service)
 
 func WithServerOption(options ...hrpc.ServerOption) Option {
@@ -136,7 +142,7 @@ func NewService(etcd *hetcd.Etcd, options ...Option) *Service {
 		install:       make(map[string]*ServerInfo),
 		servers:       make(map[string]*ServerInfo),
 		clients:       make(map[string]*client),
-		httpClient:    make(map[string]*hrpc.Client),
+		httpClient:    make(map[string]remoteClient),
 		waitSubscribe: make(chan bool, 2),
 	}
 	// 默认 JSON 编解码，可通过 Option 或 Config.Codec 覆盖
@@ -154,7 +160,9 @@ func NewService(etcd *hetcd.Etcd, options ...Option) *Service {
 
 // Service 定义了一个服务接口
 type Service struct {
-	config    *Config
+	lifecycle sync.Mutex
+	config    atomic.Pointer[Config]
+	prepared  atomic.Bool // 初始化或发布失败时，允许用相同配置重试。
 	etcd      *hetcd.Etcd
 	session   atomic.Pointer[concurrency.Session]
 	listen    atomic.Pointer[net.Listener]
@@ -165,7 +173,7 @@ type Service struct {
 	servers    map[string]*ServerInfo
 	clients    map[string]*client
 	lock       sync.RWMutex
-	httpClient map[string]*hrpc.Client
+	httpClient map[string]remoteClient
 
 	onRegisterInfo func(info *RegisterInfo)
 	onDeleteInfo   func(info *RegisterInfo)
@@ -177,39 +185,49 @@ type Service struct {
 	httpServer    atomic.Pointer[http.Server]
 	h2Server      atomic.Pointer[hrpc.H2Server]
 
-	keepMu     sync.Mutex
-	keepCancel context.CancelFunc
-	keepWG     sync.WaitGroup
+	discoveryCancel context.CancelFunc
+	discoveryWG     sync.WaitGroup
+	keepMu          sync.Mutex
+	keepCancel      context.CancelFunc
+	keepWG          sync.WaitGroup
 }
 
 // SetConfig 设置配置
 func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
-	if s.config.Equal(cfg) {
-		return nil
+	start, err := s.PrepareConfig(ctx, cfg)
+	if err != nil || start == nil {
+		return err
+	}
+	return start()
+}
+
+// PrepareConfig 先初始化依赖和本地方法，应用初始化成功后再调用返回的函数对外发布。
+func (s *Service) PrepareConfig(ctx context.Context, cfg *Config) (start func() error, err error) {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	old := s.config.Load()
+	if old.Equal(cfg) && (cfg == nil || s.prepared.Load()) {
+		return nil, nil
+	}
+	if cfg != nil && cfg.Server == nil {
+		return nil, herror.NewError("config is nil or server is nil")
+	}
+
+	// 注销、关闭监听和回收路由使用同一条路径，旧发现协程退出后才加载新配置。
+	if old != nil {
+		if err := s.shutdown(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if cfg == nil {
-		err := s.Deregister(ctx)
+		return func() error { return nil }, nil
+	}
+	s.config.Store(cfg)
+	defer func() {
 		if err != nil {
-			hlog.Error(ctx, "deregister service failed: %s", err)
+			_ = s.shutdown(ctx)
 		}
-		s.config = nil
-		return nil
-	}
-
-	// 清理旧配置的资源：注销旧 key、关闭旧 session、停止旧 keepSession。
-	// 不清理则旧 key 的租约被旧 session 持续续约，永久残留在注册中心。
-	s.stopKeepSession()
-	if oldAddr := s.GetServerAddr(); oldAddr != "" {
-		if client, err := s.etcd.GetClient(); err == nil {
-			_, _ = client.Delete(ctx, ProtocolName+oldAddr, clientv3.WithPrefix())
-		}
-	}
-	if old := s.session.Swap(nil); old != nil {
-		_ = old.Close()
-	}
-
-	// 提前保存配置：后续 addHttpClient/startRpcServer/rpcServer 重建均依赖新配置
-	s.config = cfg
+	}()
 
 	// 按配置重建 rpcServer：切换编解码器需要重建 Server，已安装服务会在下方重新注册。
 	// 配置项 Codec 优先于 NewService 的默认 JSON 与 WithServerOption 自定义项。
@@ -231,11 +249,11 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 					} else {
 						parse, err := url.Parse(item)
 						if err != nil {
-							return err
+							return nil, err
 						}
 						err = s.addHttpClient(ctx, install, parse)
 						if err != nil {
-							return err
+							return nil, err
 						}
 					}
 				}
@@ -243,39 +261,28 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 		}
 	}
 
-	err := s.startRpcServer(ctx)
-	if err != nil {
-		return err
-	}
-
-	err = s.Register(ctx)
-	if err != nil {
-		return err
-	}
-
-	if cfg.Server.Register {
-		keepCtx, cancel := context.WithCancel(ctx)
-		s.keepMu.Lock()
-		s.keepCancel = cancel
-		s.keepWG.Go(func() { s.keepSession(keepCtx) })
-		s.keepMu.Unlock()
-	}
-
-	if cfg.Client != nil && cfg.Client.Find {
-		go func() {
-			if err := s.Discovery(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				hlog.Error(ctx, "discovery service failed: %s", err)
-			}
-		}()
-	}
-
 	for _, item := range cfg.Server.List {
 		if install, ok := s.install[item]; ok {
 			s.rpcServer.Register(install.id, install.name, install.init, install.methods...)
+			// 实例上线前无法从 etcd 发现自身，不能等待自己发布才能初始化。
+			if s.isRequired(install) && cfg.Server.Register && cfg.Client != nil && cfg.Client.Find && len(cfg.Client.Server[item]) == 0 {
+				s.addLocalClient(ctx, install)
+			}
 		}
 	}
 
-	// 等待所有已安装服务都获得客户端后再初始化。
+	if cfg.Client != nil && cfg.Client.Find && cfg.Server.Register {
+		watchCtx, cancel := context.WithCancel(ctx)
+		watch, err := s.discover(watchCtx)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		s.discoveryCancel = cancel
+		s.discoveryWG.Go(func() { _ = s.watchDiscovery(watchCtx, watch) })
+	}
+
+	// 等待必需的服务都获得客户端后再初始化。
 	// checkSubscribe 需持锁调用（与 addHttpClient/addLocalClient 保持一致），
 	// 提前调用一次可覆盖「无已安装服务」或「客户端已就绪」两种立即满足的场景。
 	s.lock.Lock()
@@ -287,11 +294,50 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 		select {
 		case <-s.waitSubscribe:
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
-	s.rpcServer.Init(ctx, cfg.Server.List...)
-	return nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.rpcServer.Init(ctx, cfg.Server.List...); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.prepared.Store(true)
+	return func() (err error) {
+		s.lifecycle.Lock()
+		defer s.lifecycle.Unlock()
+		if s.config.Load() != cfg {
+			return http.ErrServerClosed
+		}
+		defer func() {
+			if err != nil {
+				_ = s.shutdown(ctx)
+			}
+		}()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.startRpcServer(ctx); err != nil {
+			return err
+		}
+
+		if err := s.Register(ctx); err != nil {
+			return err
+		}
+
+		if cfg.Server.Register {
+			keepCtx, cancel := context.WithCancel(ctx)
+			s.keepMu.Lock()
+			s.keepCancel = cancel
+			s.keepWG.Go(func() { s.keepSession(keepCtx) })
+			s.keepMu.Unlock()
+		}
+		return nil
+	}, nil
 }
 
 // 主动下线前先停止重注册，等待可能已发起的 Put 返回后再删除服务。
@@ -330,11 +376,12 @@ func (s *Service) Register(ctx context.Context) error {
 	s.session.Store(nil)
 
 	// 检查配置是否为空
-	if s.config == nil || s.config.Server == nil {
+	cfg := s.config.Load()
+	if cfg == nil || cfg.Server == nil {
 		return herror.NewError("config is nil or server is nil")
 	}
 	// 如果配置中未开启注册，则不进行注册
-	if s.config == nil || !s.config.Server.Register {
+	if !cfg.Server.Register {
 		return nil
 	}
 
@@ -344,7 +391,7 @@ func (s *Service) Register(ctx context.Context) error {
 		return err
 	}
 
-	leaseTime := s.config.Server.LeaseTime
+	leaseTime := cfg.Server.LeaseTime
 	if leaseTime == 0 {
 		leaseTime = 5
 	}
@@ -359,7 +406,7 @@ func (s *Service) Register(ctx context.Context) error {
 		return herror.Wrap(err)
 	}
 
-	config := s.config.Server.Http
+	config := cfg.Server.Http
 	var path string
 	if config != nil && config.Path != nil {
 		path = *config.Path
@@ -371,7 +418,7 @@ func (s *Service) Register(ctx context.Context) error {
 	}
 
 	addr := s.GetServerAddr()
-	for _, key := range s.config.Server.List {
+	for _, key := range cfg.Server.List {
 		if _, ok := s.install[key]; ok {
 			// 构造服务注册信息
 			info := &RegisterInfo{
@@ -435,24 +482,34 @@ func (s *Service) Deregister(ctx context.Context) error {
 
 // Discovery 发现服务
 func (s *Service) Discovery(ctx context.Context) error {
-	if s.config == nil || s.config.Server == nil {
+	cfg := s.config.Load()
+	if cfg == nil || cfg.Server == nil {
 		return nil
 	}
-	if !s.config.Server.Register {
+	if !cfg.Server.Register {
 		return nil
 	}
 
+	watch, err := s.discover(ctx)
+	if err != nil {
+		return err
+	}
+	return s.watchDiscovery(ctx, watch)
+}
+
+// 先同步加载现有路由，初始化方法可以直接使用已上线的依赖。
+func (s *Service) discover(ctx context.Context) (clientv3.WatchChan, error) {
 	//获取etcd客户端
 	client, err := s.etcd.GetClient()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// 构造服务查询信息
 	name := ProtocolName
 	resp, err := client.Get(ctx, name, clientv3.WithPrefix())
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// 解析服务信息
@@ -465,7 +522,11 @@ func (s *Service) Discovery(ctx context.Context) error {
 
 	// 监听服务变化。从全量拉取的下一个 revision 开始监听，
 	// 否则 Get 与 Watch 间隙中发生的删除事件会永久丢失。
-	watchCh := client.Watch(ctx, name, clientv3.WithPrefix(), clientv3.WithRev(resp.Header.Revision+1))
+	return client.Watch(ctx, name, clientv3.WithPrefix(), clientv3.WithRev(resp.Header.Revision+1)), nil
+}
+
+// watchDiscovery 处理初始快照之后的路由变更。
+func (s *Service) watchDiscovery(ctx context.Context, watchCh clientv3.WatchChan) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -495,11 +556,12 @@ func (s *Service) Discovery(ctx context.Context) error {
 
 // startRpcServer 启动RPC服务
 func (s *Service) startRpcServer(ctx context.Context) error {
-	if s.config == nil || s.config.Server == nil || s.config.Server.Http == nil {
+	cfg := s.config.Load()
+	if cfg == nil || cfg.Server == nil || cfg.Server.Http == nil {
 		return nil
 	}
 
-	config := s.config.Server.Http
+	config := cfg.Server.Http
 	var path = "/"
 	if config.Path != nil {
 		// Path 为 "/" 时构造出 "//"，会导致 HTTP 路由匹配与路径截取错位
@@ -519,11 +581,12 @@ func (s *Service) startRpcServer(ctx context.Context) error {
 		return err
 	}
 	s.listen.Store(&listen)
-	s.addr.Store(nil) // 监听地址变化后清空缓存，下次 GetServerAddr 重新解析
+	addr := serverAddr(listen)
+	s.addr.Store(&addr)
 	hlog.Info(ctx, "start rpc server: %s", listen.Addr())
 
 	// 按配置选择传输层
-	if s.config.GetTransport() == TransportH2Framer {
+	if cfg.GetTransport() == TransportH2Framer {
 		return s.startH2FramerServer(ctx, path, listen)
 	}
 	return s.startHttpServer(ctx, path, listen)
@@ -531,7 +594,7 @@ func (s *Service) startRpcServer(ctx context.Context) error {
 
 // startHttpServer 基于标准库 net/http 启动 RPC 服务
 func (s *Service) startHttpServer(ctx context.Context, path string, listen net.Listener) error {
-	config := s.config.Server.Http
+	config := s.config.Load().Server.Http
 
 	mux := http.NewServeMux()
 	mux.Handle(path, hrpc.NewHttpServer(path, s.rpcServer))
@@ -558,7 +621,7 @@ func (s *Service) startHttpServer(ctx context.Context, path string, listen net.L
 
 // startH2FramerServer 基于 hrpc.H2Framer 启动 RPC 服务
 func (s *Service) startH2FramerServer(ctx context.Context, path string, listen net.Listener) error {
-	config := s.config.Server.Http
+	config := s.config.Load().Server.Http
 
 	tlsConfig, err := s.newTlsConfig(config)
 	if err != nil {
@@ -639,26 +702,22 @@ func (s *Service) generateSelfSignedCert(privateKey *ecdsa.PrivateKey) (tls.Cert
 	return cert, nil
 }
 
-// GetServerAddr 获取服务地址。
-// 多网卡机器上每次遍历网卡解析可能得到不同地址，首次解析成功后缓存，
-// 保证 Register 写入的 key 与 Deregister 删除的 prefix 使用一致地址。
+// GetServerAddr 返回启动监听时确定的地址，注册和注销使用相同值。
 func (s *Service) GetServerAddr() string {
-	if addr := s.addr.Load(); addr != nil && *addr != "" {
+	if addr := s.addr.Load(); addr != nil {
 		return *addr
 	}
+	return ""
+}
 
-	listen := s.listen.Load()
-	if listen == nil {
-		return ""
-	}
-	addr, port, err := net.SplitHostPort((*listen).Addr().String())
+// serverAddr 在监听成功时选取一次对外地址。
+func serverAddr(listen net.Listener) string {
+	addr, port, err := net.SplitHostPort(listen.Addr().String())
 	if err != nil {
 		return ""
 	}
 	if addr != "::" {
-		result := addr + ":" + port
-		s.addr.Store(&result)
-		return result
+		return addr + ":" + port
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -678,14 +737,10 @@ func (s *Service) GetServerAddr() string {
 			continue
 		}
 
-		result := ip.String() + ":" + port
-		s.addr.Store(&result)
-		return result
+		return ip.String() + ":" + port
 	}
 
-	result := addrs[0].(*net.IPNet).IP.String() + ":" + port
-	s.addr.Store(&result)
-	return result
+	return addrs[0].(*net.IPNet).IP.String() + ":" + port
 }
 
 // parseRegisterInfo 解析服务注册信息
@@ -742,7 +797,7 @@ func (s *Service) parseDeleteInfo(v *mvccpb.KeyValue) error {
 
 // newEncoder 按配置返回编解码器（服务端与客户端共用）
 func (s *Service) newEncoder() hrpc.Encoder {
-	if s.config != nil && s.config.GetCodec() == CodecHBuf {
+	if s.config.Load().GetCodec() == CodecHBuf {
 		return hrpc.NewHBufEncode()
 	}
 	return hrpc.NewJsonEncode()
@@ -750,7 +805,7 @@ func (s *Service) newEncoder() hrpc.Encoder {
 
 // newDecoder 按配置返回解码器（服务端与客户端共用）
 func (s *Service) newDecoder() hrpc.Decoder {
-	if s.config != nil && s.config.GetCodec() == CodecHBuf {
+	if s.config.Load().GetCodec() == CodecHBuf {
 		return hrpc.NewHBufDecode()
 	}
 	return hrpc.NewJsonDecode()
@@ -770,7 +825,17 @@ func (s *Service) delHttpClient(install *ServerInfo, host string) error {
 		// 替换成新切片指针
 		val.list = newList
 	}
-	delete(s.httpClient, host)
+	for _, c := range s.clients {
+		for _, route := range c.list {
+			if !route.isLocal && route.host == host {
+				return nil
+			}
+		}
+	}
+	if conn, ok := s.httpClient[host]; ok {
+		delete(s.httpClient, host)
+		conn.http.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -784,7 +849,7 @@ func (s *Service) addHttpClient(ctx context.Context, install *ServerInfo, addr *
 		// 按配置选择传输层与客户端编解码器。
 		// 服务端证书为自签名或自定义，客户端统一跳过证书校验。
 		var httpOptions []hrpc.HttpClientOption
-		if s.config != nil && s.config.GetTransport() == TransportH2Framer {
+		if s.config.Load().GetTransport() == TransportH2Framer {
 			httpOptions = append(httpOptions,
 				hrpc.WithInsecureSkipVerify(true),
 				hrpc.WithH2FramerTransport(hrpc.NewH2FramerTransport(hrpc.WithFramerInsecureSkipVerify(true))),
@@ -792,13 +857,14 @@ func (s *Service) addHttpClient(ctx context.Context, install *ServerInfo, addr *
 		} else {
 			httpOptions = append(httpOptions, hrpc.WithInsecureSkipVerify(true))
 		}
-		connect = hrpc.NewClient(
-			hrpc.NewHttpClient(addr.String(), httpOptions...).Request,
+		connect.http = hrpc.NewHttpClient(addr.String(), httpOptions...)
+		connect.rpc = hrpc.NewClient(
+			connect.http.Request,
 			hrpc.WithClientEncoder(s.newEncoder()),
 			hrpc.WithClientDecode(s.newDecoder()),
 		)
 		for _, option := range s.clientOption {
-			option(connect)
+			option(connect.rpc)
 		}
 		s.httpClient[addr.Host] = connect
 	}
@@ -811,8 +877,13 @@ func (s *Service) addHttpClient(ctx context.Context, install *ServerInfo, addr *
 		}
 		s.clients[install.name] = c
 	}
+	for _, route := range c.list {
+		if !route.isLocal && route.host == addr.Host {
+			return nil
+		}
+	}
 	c.list = append(c.list, Router{
-		Init:    install.client(connect),
+		Init:    install.client(connect.rpc),
 		isLocal: false,
 		host:    addr.Host,
 	})
@@ -866,13 +937,23 @@ func (s *Service) GetClient(name string, dispatch Dispatch) hrpc.Init {
 	return c
 }
 
+// isRequired 让本地路由补全和服务发现使用同一份启动依赖。
+func (s *Service) isRequired(info *ServerInfo) bool {
+	if cfg := s.config.Load(); cfg != nil && cfg.Client != nil {
+		if required, ok := cfg.Client.Required[info.name]; ok {
+			return required
+		}
+	}
+	return info.required
+}
+
 // 检测服务是否未完成订阅。调用方需持有 s.lock。
 func (s *Service) checkSubscribe(ctx context.Context) {
 	if !s.isSubscribe {
 		keys := make([]string, 0, len(s.install))
 		for key, val := range s.install {
-			if val.required {
-				if _, ok := s.clients[key]; !ok {
+			if s.isRequired(val) {
+				if c := s.clients[key]; c == nil || len(c.list) == 0 {
 					keys = append(keys, key)
 				}
 			}
@@ -888,31 +969,53 @@ func (s *Service) checkSubscribe(ctx context.Context) {
 }
 
 func (s *Service) Shutdown(ctx context.Context) error {
+	s.lifecycle.Lock()
+	defer s.lifecycle.Unlock()
+	return s.shutdown(ctx)
+}
+
+// shutdown 释放本轮配置的资源，调用方持有 lifecycle。
+func (s *Service) shutdown(ctx context.Context) error {
+	s.prepared.Store(false)
 	s.stopKeepSession()
-	// 直接调用 Shutdown 时也要释放注册租约。App 已注销的实例不会重复删除。
 	if s.session.Load() != nil {
 		if err := s.Deregister(ctx); err != nil {
 			hlog.Error(ctx, "deregister service failed: %s", err)
 		}
 	}
-	if h2Server := s.h2Server.Swap(nil); h2Server != nil {
-		// 先停止接收新连接，再等待已建立连接上的在途请求。
-		if listen := s.listen.Load(); listen != nil {
-			_ = (*listen).Close()
+	if s.discoveryCancel != nil {
+		s.discoveryCancel()
+		s.discoveryWG.Wait()
+		s.discoveryCancel = nil
+	}
+
+	listen := s.listen.Swap(nil)
+	s.addr.Store(nil)
+	var err error
+	if server := s.httpServer.Swap(nil); server != nil {
+		if err = server.Shutdown(ctx); err != nil {
+			_ = server.Close()
 		}
-		return h2Server.Shutdown(ctx)
 	}
-
-	server := s.httpServer.Swap(nil)
-	if server == nil {
-		return nil
+	// H2 使用独立监听，TLS 初始化失败时也可能只有监听器。
+	if listen != nil {
+		_ = (*listen).Close()
 	}
-
-	hlog.Info(ctx, " hrpc server closing")
-	defer func() {
-		hlog.Info(ctx, "hrpc server closed")
-	}()
-	return server.Shutdown(ctx)
+	if server := s.h2Server.Swap(nil); server != nil {
+		err = server.Shutdown(ctx)
+	}
+	s.config.Store(nil)
+	s.lock.Lock()
+	pool := s.httpClient
+	s.httpClient = make(map[string]remoteClient)
+	clear(s.clients)
+	s.isSubscribe = false
+	s.waitSubscribe = make(chan bool, 2)
+	s.lock.Unlock()
+	for _, conn := range pool {
+		conn.http.CloseIdleConnections()
+	}
+	return err
 }
 
 // ServerInfo 服务描述

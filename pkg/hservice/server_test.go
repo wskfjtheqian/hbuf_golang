@@ -107,14 +107,14 @@ func installEchoService(t *testing.T, service *hservice.Service) {
 }
 
 // installService 通过公共 API 注册一个名为 name 的 mock 服务，返回本地 init 实例
-func installService(t *testing.T, service *hservice.Service, name string) *mockService {
+func installService(t *testing.T, service *hservice.Service, name string, opts ...hservice.RegisterOption) *mockService {
 	t.Helper()
 	init := &mockService{name: name}
 	hservice.Register(service, init, func(r hrpc.ServerRegister, s *mockService) {
 		r.Register(0, name, s)
 	}, func(c *hrpc.Client) *mockService {
 		return &mockService{name: "client-" + name}
-	})
+	}, opts...)
 	return init
 }
 
@@ -457,13 +457,17 @@ func TestConfig_Equal_FieldDiff(t *testing.T) {
 		t.Error("Client.Server 值不同不应相等")
 	}
 
-	// Http 字段为指针比较：值相同但指针不同会被判定为不相等（当前设计行为，改动前勿移除本断言）
+	// 重新解析配置会创建新指针，比较路径内容。
 	diffPath := &hservice.Config{
 		Server: &hservice.Server{Register: true, List: []string{"user"}, Http: &hservice.Http{Path: hutl.ToPointer("/")}},
 		Client: &hservice.Client{Find: true, Server: map[string][]string{"user": {"local"}}},
 	}
+	if !base.Equal(diffPath) {
+		t.Error("Http.Path 值相同应相等")
+	}
+	diffPath.Server.Http.Path = hutl.ToPointer("/changed/")
 	if base.Equal(diffPath) {
-		t.Error("Http.Path 指针不同不应相等")
+		t.Error("Http.Path 值不同不应相等")
 	}
 }
 
@@ -676,25 +680,18 @@ func TestService_SetConfigTwice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// 关闭服务发现：规避 s.config 字段已知并发读写问题，config 改为 atomic 后可开启
-	newCfg := func() *hservice.Config {
-		cfg := newTestConfig("user")
-		cfg.Client.Find = false
-		return cfg
-	}
-
-	if err := service.SetConfig(ctx, newCfg()); err != nil {
+	cfg := newTestConfig("user")
+	if err := service.SetConfig(ctx, cfg); err != nil {
 		t.Fatal("第一次设置服务配置失败:", err)
 	}
 
-	// 同一对象再次设置：Equal 为 true，幂等返回
-	cfg := newCfg()
-	if err := service.SetConfig(ctx, cfg); err != nil {
+	if err := service.SetConfig(ctx, newTestConfig("user")); err != nil {
 		t.Fatal("第二次设置服务配置（幂等路径）失败:", err)
 	}
 
-	// 字段值相同但对象不同：Equal 为 false，需完整重跑（重新监听/注册/keepSession 替换）而不 panic 或阻塞
-	if err := service.SetConfig(ctx, newCfg()); err != nil {
+	next := newTestConfig("user")
+	next.Server.LeaseTime++
+	if err := service.SetConfig(ctx, next); err != nil {
 		t.Fatal("第三次设置服务配置（完整重跑路径）失败:", err)
 	}
 
@@ -904,7 +901,7 @@ func TestService_SetConfig_WaitTimeout(t *testing.T) {
 	defer e.Shutdown(context.Background())
 
 	service := hservice.NewService(e)
-	installService(t, service, "user")
+	installService(t, service, "user", hservice.WithRequired(true))
 	defer service.Shutdown(context.Background())
 
 	// 无任何客户端配置：checkSubscribe 永不满足，SetConfig 应随 ctx 超时返回
@@ -922,8 +919,9 @@ func TestService_SetConfig_WaitTimeout(t *testing.T) {
 		t.Errorf("应返回超时错误，实际: %v", err)
 	}
 
-	// 清理：RPC 服务已启动，可正常注销
-	_ = service.Deregister(context.Background())
+	if addr := service.GetServerAddr(); addr != "" {
+		t.Fatalf("必需依赖未上线时不应启动监听，实际为 %s", addr)
+	}
 }
 
 // TestService_Shutdown_Started 集成测试：启动后 Shutdown 正常关闭 HTTP 服务。

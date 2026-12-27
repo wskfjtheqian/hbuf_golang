@@ -618,6 +618,7 @@ func NewWebSocketServer(response Response, options ...WebSocketServerOptions) *W
 		pingInterval: 30 * time.Second,
 		upgrader:     &ws.HTTPUpgrader{},
 		manager:      NewClientManager(0),
+		conns:        make(map[*webSocket]struct{}),
 	}
 
 	for _, option := range options {
@@ -642,10 +643,23 @@ type WebSocketServer struct {
 	upgrader           *ws.HTTPUpgrader
 	lock               sync.Mutex
 	listener           net.Listener
+	handshake          net.Conn                // 独立监听模式下正在握手的连接
+	conns              map[*webSocket]struct{} // 包括无标识和登记中的连接，nil 表示已关停
+}
+
+// closed 判断是否已停止接入连接。
+func (w *WebSocketServer) closed() bool {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+	return w.conns == nil
 }
 
 // Serve 启动WebSocket服务器
 func (w *WebSocketServer) ServeHTTP(writer http.ResponseWriter, request *http.Request, id string, onConnect func(), onClose func()) {
+	if w.closed() {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	conn, _, _, err := w.upgrader.Upgrade(request, writer)
 	if err != nil {
 		http.Error(writer, http.StatusText(http.StatusUpgradeRequired), http.StatusUpgradeRequired)
@@ -662,6 +676,11 @@ func (w *WebSocketServer) ListenAndServe(ctx context.Context, addr string) error
 		return err
 	}
 	w.lock.Lock()
+	if w.conns == nil {
+		w.lock.Unlock()
+		_ = listener.Close()
+		return http.ErrServerClosed
+	}
 	w.listener = listener
 	w.lock.Unlock()
 	defer func() {
@@ -670,10 +689,8 @@ func (w *WebSocketServer) ListenAndServe(ctx context.Context, addr string) error
 		w.lock.Unlock()
 		_ = listener.Close()
 	}()
-	go func() {
-		<-ctx.Done()
-		_ = listener.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
 
 	upgrade := ws.Upgrader{
 		ReadBufferSize:  1024,
@@ -684,8 +701,20 @@ func (w *WebSocketServer) ListenAndServe(ctx context.Context, addr string) error
 		if err != nil {
 			return err
 		}
+		w.lock.Lock()
+		if w.conns == nil {
+			w.lock.Unlock()
+			_ = conn.Close()
+			return http.ErrServerClosed
+		}
+		w.handshake = conn
+		w.lock.Unlock()
 		_, err = upgrade.Upgrade(conn)
+		w.lock.Lock()
+		w.handshake = nil
+		w.lock.Unlock()
 		if err != nil {
+			_ = conn.Close()
 			return err
 		}
 		w.handleConnection(ctx, conn, "", nil, nil)
@@ -711,28 +740,42 @@ func (w *WebSocketServer) handleConnection(ctx context.Context, conn net.Conn, i
 	socket.pongWait = w.pongWait
 	socket.pingInterval = w.pingInterval
 
+	// 升级期间可能已关停。先登记连接再执行回调，关停时也能关闭正在登记的连接。
+	w.lock.Lock()
+	if w.conns == nil {
+		w.lock.Unlock()
+		socket.Close(ctx)
+		return
+	}
+	w.conns[socket] = struct{}{}
+	w.lock.Unlock()
+
 	if onConnect != nil {
 		onConnect()
 	}
 	// onClose 必须在 run 之前设置,保证读 goroutine 退出时读取无竞态
 	socket.onClose = func() {
-		if w.manager.CompareAndDelete(id, socket) && onClose != nil {
+		w.lock.Lock()
+		delete(w.conns, socket)
+		w.lock.Unlock()
+		if len(id) > 0 {
+			w.manager.CompareAndDelete(id, socket)
+		}
+		if onClose != nil {
 			onClose()
-		} else if len(id) == 0 && onConnect != nil {
-			onConnect()
 		}
 	}
-	socket.run()
-
+	if w.closed() {
+		socket.onClose()
+		return
+	}
 	if len(id) > 0 {
 		old, ok := w.manager.Swap(id, socket)
 		if ok {
 			old.Close(ctx)
-			if onClose != nil {
-				onClose()
-			}
 		}
 	}
+	socket.run()
 }
 
 // CloseClient 关闭客户端
@@ -748,14 +791,20 @@ func (w *WebSocketServer) Shutdown(ctx context.Context) error {
 	w.lock.Lock()
 	listener := w.listener
 	w.listener = nil
+	handshake := w.handshake
+	w.handshake = nil
+	conns := w.conns
+	w.conns = nil
 	w.lock.Unlock()
 	if listener != nil {
 		_ = listener.Close()
 	}
-	w.manager.Range(func(key string, client *webSocket) bool {
+	if handshake != nil {
+		_ = handshake.Close()
+	}
+	for client := range conns {
 		client.Close(ctx)
-		return true
-	})
+	}
 	return nil
 }
 

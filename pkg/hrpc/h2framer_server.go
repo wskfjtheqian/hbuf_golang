@@ -166,6 +166,7 @@ func (h *H2Server) Shutdown(ctx context.Context) error {
 			cc.shutdown(http.ErrServerClosed)
 		}
 	}
+wait:
 	for _, cc := range conns {
 		select {
 		case <-cc.done:
@@ -173,7 +174,7 @@ func (h *H2Server) Shutdown(ctx context.Context) error {
 			for _, conn := range conns {
 				conn.shutdown(ctx.Err())
 			}
-			return ctx.Err()
+			break wait
 		}
 	}
 	return h.srv.Shutdown(ctx)

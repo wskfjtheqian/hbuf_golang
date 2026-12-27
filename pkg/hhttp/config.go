@@ -11,7 +11,7 @@ var LogHTTP = hlog.INFO + 200
 
 type Config struct {
 	Addr *string `yaml:"Addr"`
-	// HTTPS 运行期间每秒检查一次文件内容，证书和私钥匹配后一起生效。
+	// HTTPS 监听文件变化，证书和私钥匹配后一起生效。
 	Crt *string `yaml:"Crt"` // PEM 证书链文件路径
 	Key *string `yaml:"Key"` // PEM 私钥文件路径
 }

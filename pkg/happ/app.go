@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os/signal"
 	"runtime"
+	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -90,6 +92,9 @@ type App struct {
 	closeDuration time.Duration
 	onShutdown    []func(ctx context.Context) error
 	health        *Health
+
+	serviceMu sync.Mutex
+	startRPC  func() error // Run 启动阶段暂存发布操作，防止配置更新与发布交错。
 }
 
 func (a *App) SetOnShutdown(onShutdown ...func(ctx context.Context) error) {
@@ -98,6 +103,11 @@ func (a *App) SetOnShutdown(onShutdown ...func(ctx context.Context) error) {
 
 // SetConfig 设置配置
 func (a *App) SetConfig(ctx context.Context, conf *Config) error {
+	a.serviceMu.Lock()
+	defer a.serviceMu.Unlock()
+	if a.health.IsShuttingDown() {
+		return http.ErrServerClosed
+	}
 	err := a.nats.SetConfig(ctx, conf.Nats)
 	if err != nil {
 		return err
@@ -118,14 +128,39 @@ func (a *App) SetConfig(ctx context.Context, conf *Config) error {
 		return err
 	}
 
-	err = a.service.SetConfig(ctx, conf.Service)
-	if err != nil {
+	if a.startRPC == nil {
+		return a.service.SetConfig(ctx, conf.Service)
+	}
+	start, err := a.service.PrepareConfig(ctx, conf.Service)
+	if start != nil && err == nil {
+		a.startRPC = start
+	}
+	return err
+}
+
+// publish 在初始化完成时发布一次暂存的 RPC 服务。
+func (a *App) publish(ctx context.Context) error {
+	a.serviceMu.Lock()
+	defer a.serviceMu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return nil
+	if a.health.IsShuttingDown() {
+		return http.ErrServerClosed
+	}
+	if a.startRPC != nil {
+		if err := a.startRPC(); err != nil {
+			return err
+		}
+		a.startRPC = nil
+	}
+	return ctx.Err()
 }
 
 func (a *App) Init(ctx context.Context, fn func(ctx context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// 1. 标记为"启动中"状态
 	a.health.SetLive(true)
 	a.health.SetReady(false)
@@ -141,6 +176,12 @@ func (a *App) Init(ctx context.Context, fn func(ctx context.Context) error) erro
 	if err := fn(ctx); err != nil {
 		a.health.SetLive(false) // 初始化失败，标记为不健康
 		return fmt.Errorf("init function failed: %w", err)
+	}
+
+	// 4. 所有应用入口初始化成功后才开始接收 RPC。
+	if err := a.publish(ctx); err != nil {
+		a.health.SetLive(false)
+		return err
 	}
 
 	// 5. 标记为"已启动"和"就绪"
@@ -194,95 +235,148 @@ func (a *App) Run(fn func(ctx context.Context) error) {
 	ctx, stop := signal.NotifyContext(a.ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	a.run(ctx, fn)
+}
+
+// run 从启动阶段开始响应退出信号，并限制总退出时间。
+func (a *App) run(signalCtx context.Context, fn func(context.Context) error) {
 	mainCtx, mainCancel := context.WithCancel(a.ctx)
 	defer mainCancel()
 
-	err := fn(mainCtx)
-	if err != nil {
-		herror.PrintStack(a.ctx, err)
+	// 初始化也可能阻塞在配置加载或服务发现。启动期间允许信号取消，
+	// 正常运行后则必须等流量摘除再取消业务上下文。
+	a.serviceMu.Lock()
+	a.startRPC = func() error { return nil }
+	a.serviceMu.Unlock()
+	started := make(chan struct{})
+	var startErr error
+	// 保持 Run 调用方原有的 panic 捕获行为。
+	var phasePanic any
+	finish := func(done chan struct{}) {
+		if v := recover(); v != nil {
+			hlog.Error(a.ctx, "application panic: %v\n%s", v, debug.Stack())
+			phasePanic = v
+		}
+		close(done)
 	}
+	go func() {
+		defer finish(started)
+		if startErr = fn(mainCtx); startErr == nil {
+			// 兼容未显式调用 Init 的应用。
+			startErr = a.publish(mainCtx)
+		}
+	}()
 
-	<-ctx.Done()
-	hlog.Info(a.ctx, "shutdown server ...")
-	shutdownCtx, shutdownCancel := context.WithTimeout(hlog.WithContext(context.Background(), hlog.FromContext(a.ctx)), a.closeDuration)
-	defer shutdownCancel()
-
-	// 先退出就绪状态，避免注销等待 etcd 时仍被探针判为可用。
-	a.health.SetShuttingDown()
-	err = a.service.Deregister(shutdownCtx)
-	if err != nil {
-		hlog.Error(a.ctx, "Deregister failed: %v", err)
-	}
-
-	// 等待流量摘除（给 K8S 时间更新 Endpoint）
-	hlog.Info(ctx, "waiting %s for traffic to drain...", (a.closeDuration / 2).String())
+	running := false
 	select {
-	case <-time.After(a.closeDuration / 2):
-	case <-shutdownCtx.Done():
+	case <-started:
+		if phasePanic != nil {
+			panic(phasePanic)
+		}
+		if startErr != nil {
+			herror.PrintStack(a.ctx, startErr)
+		} else {
+			running = true
+			<-signalCtx.Done()
+		}
+	case <-signalCtx.Done():
 	}
 
+	a.health.SetShuttingDown()
+	defer a.health.Shutdown()
+	ctx, cancel := context.WithTimeout(a.ctx, a.closeDuration)
+	defer cancel()
+	if !running {
+		mainCancel()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			hlog.Warn(a.ctx, "timeout waiting for initialization to stop")
+			return
+		}
+	}
+
+	// 关闭钩子和部分驱动可能不响应取消，整个退出过程共享一个截止时间。
+	done := make(chan struct{})
+	go func() {
+		defer finish(done)
+		a.shutdown(ctx, mainCancel, running)
+	}()
+	select {
+	case <-done:
+		if phasePanic != nil {
+			panic(phasePanic)
+		}
+		hlog.Info(a.ctx, "shutdown completed")
+	case <-ctx.Done():
+		hlog.Warn(a.ctx, "shutdown timeout after %s, forcing exit", a.closeDuration.String())
+		a.printRunningGoroutines()
+	}
+}
+
+// shutdown 先摘除流量，再依次关闭入口、RPC 和依赖。
+func (a *App) shutdown(ctx context.Context, mainCancel context.CancelFunc, running bool) {
+	hlog.Info(ctx, "shutdown server ...")
+	// 等待已经开始的配置更新完成，防止下线后又被发布。
+	a.serviceMu.Lock()
+	a.startRPC = nil
+	a.serviceMu.Unlock()
+	if a.service.GetServerAddr() != "" {
+		if err := a.service.Deregister(ctx); err != nil {
+			hlog.Error(ctx, "Deregister failed: %v", err)
+		}
+	}
+	if running {
+		hlog.Info(ctx, "waiting %s for traffic to drain...", a.closeDuration/2)
+		select {
+		case <-time.After(a.closeDuration / 2):
+		case <-ctx.Done():
+			return
+		}
+	}
 	mainCancel()
 
 	hlog.Info(ctx, "waiting app to shutdown")
 	if len(a.onShutdown) > 0 && a.onShutdown[0] != nil {
-		err = a.onShutdown[0](shutdownCtx)
-		if err != nil {
+		if err := a.onShutdown[0](ctx); err != nil {
 			hlog.Error(ctx, "onShutdown 1 error: %v", err)
 		}
 	}
 
-	err = a.service.Shutdown(shutdownCtx)
-	if err != nil {
+	if err := a.service.Shutdown(ctx); err != nil {
 		hlog.Error(ctx, "service close error: %v", err)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		hgo.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		hlog.Info(a.ctx, "all goroutines completed")
-	case <-shutdownCtx.Done():
-		hlog.Warn(a.ctx, "shutdown timeout after %s, forcing exit", a.closeDuration.String())
-		a.printRunningGoroutines()
-	}
+	hgo.Wait()
 
 	// 再关闭第二批（如数据库）
 	for i := 1; i < len(a.onShutdown); i++ {
 		if a.onShutdown[i] != nil {
-			err = a.onShutdown[i](a.ctx)
-			if err != nil {
+			if err := a.onShutdown[i](ctx); err != nil {
 				hlog.Error(ctx, "onShutdown %d error: %v", i, err)
 			}
 		}
 	}
 
-	err = a.sqlDb.Shutdown(a.ctx)
+	err := a.sqlDb.Shutdown(ctx)
 	if err != nil {
-		hlog.Error(a.ctx, "sqlDb close error: %v", err)
+		hlog.Error(ctx, "sqlDb close error: %v", err)
 	}
 
-	err = a.redis.Shutdown(a.ctx)
+	err = a.redis.Shutdown(ctx)
 	if err != nil {
-		hlog.Error(a.ctx, "redis close error: %v", err)
+		hlog.Error(ctx, "redis close error: %v", err)
 	}
 
-	err = a.nats.Shutdown(a.ctx)
+	err = a.nats.Shutdown(ctx)
 	if err != nil {
-		hlog.Error(a.ctx, "nats close error: %v", err)
+		hlog.Error(ctx, "nats close error: %v", err)
 	}
 
 	err = a.etcd.Shutdown(ctx)
 	if err != nil {
-		hlog.Error(a.ctx, "etcd close error: %v", err)
+		hlog.Error(ctx, "etcd close error: %v", err)
 	}
-
-	a.health.Shutdown()
-	hlog.Info(a.ctx, "shutdown completed")
-	return
 }
 
 // printRunningGoroutines 打印还在运行的 goroutine（调试用）

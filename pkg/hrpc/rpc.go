@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -425,6 +426,11 @@ type Init interface {
 	Init(ctx context.Context)
 }
 
+// BeforeInit 可选的启动准备步骤，所有启用的服务准备成功后才依次执行 Init。
+type BeforeInit interface {
+	BeforeInit(ctx context.Context) error
+}
+
 // ServerOption 服务器选项
 type ServerOption func(*Server)
 
@@ -483,7 +489,8 @@ type Server struct {
 	decode     Decoder
 	encode     Encoder
 	middleware Middleware
-	wait       sync.WaitGroup
+	pending    atomic.Int64
+	drained    chan struct{}
 	shutdowns  []func(ctx context.Context) error
 }
 
@@ -503,12 +510,15 @@ func (s *Server) Register(id int32, name string, init Init, methods ...*Method) 
 
 // Response 处理RPC请求
 func (s *Server) Response(ctx context.Context, path string, writer io.Writer, reader io.Reader, header http.Header) error {
-	s.wait.Add(1)
-	defer s.wait.Done()
-
 	s.lock.RLock()
+	if s.drained != nil {
+		s.lock.RUnlock()
+		return http.ErrServerClosed
+	}
+	s.pending.Add(1)
 	method, ok := s.methods[path]
 	s.lock.RUnlock()
+	defer s.release()
 
 	if !ok {
 		return NewResult[hbuf.Data](CodeNotFound, "method not found", nil)
@@ -562,15 +572,21 @@ func (s *Server) Init(ctx context.Context, list ...string) error {
 	defer cancelFunc()
 
 	_, err := s.middleware(func(ctx context.Context, req any) (any, error) {
-		if len(list) > 0 {
-			for _, key := range list {
-				if init, ok := s.inits[key+"/"]; ok {
-					init.Init(ctx)
-					hlog.Info(ctx, "finish init %s", strings.TrimRight(key, "/"))
+		if len(list) == 0 {
+			list = make([]string, 0, len(s.inits))
+			for key := range s.inits {
+				list = append(list, strings.TrimSuffix(key, "/"))
+			}
+		}
+		for _, key := range list {
+			if service, ok := s.inits[key+"/"].(BeforeInit); ok {
+				if err := service.BeforeInit(ctx); err != nil {
+					return nil, err
 				}
 			}
-		} else {
-			for key, init := range s.inits {
+		}
+		for _, key := range list {
+			if init, ok := s.inits[key+"/"]; ok {
 				init.Init(ctx)
 				hlog.Info(ctx, "finish init %s", strings.TrimRight(key, "/"))
 			}
@@ -598,17 +614,38 @@ func (s *Server) OnShutdown(hook func(ctx context.Context) error) {
 	s.shutdowns = append(s.shutdowns, hook)
 }
 
-func (s *Server) Shutdown(ctx context.Context) error {
-	s.lock.RLock()
-	hooks := append([]func(ctx context.Context) error{}, s.shutdowns...)
-	s.lock.RUnlock()
-	for _, hook := range hooks {
-		if err := hook(ctx); err != nil {
-			return err
-		}
+// release 每个响应结束时减一，关停执行完钩子后再减一次，只有全部完成才会到 -1。
+func (s *Server) release() {
+	if s.pending.Add(-1) == -1 {
+		close(s.drained)
 	}
-	s.wait.Wait()
-	return nil
+}
+
+// Shutdown 停止接入新请求，按注册顺序执行钩子，在 ctx 期限内等待响应写完。
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.lock.Lock()
+	if s.drained == nil {
+		s.drained = make(chan struct{})
+		hooks := s.shutdowns
+		s.lock.Unlock()
+		for _, hook := range hooks {
+			if err := hook(ctx); err != nil {
+				s.release()
+				if ctx.Err() != nil {
+					return errors.Join(ctx.Err(), err)
+				}
+				return err
+			}
+		}
+		s.release()
+	} else {
+		s.lock.Unlock()
+	}
+	select {
+	case <-s.drained:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
 }
 
 //////////////////////////////////////////////////////

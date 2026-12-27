@@ -59,6 +59,11 @@ type HttpClient struct {
 	middleware RequestMiddleware
 }
 
+// CloseIdleConnections 释放空闲连接，保留在途请求。
+func (h *HttpClient) CloseIdleConnections() {
+	h.client.CloseIdleConnections()
+}
+
 func (h *HttpClient) Request(ctx context.Context, path string, notification bool, callback func(writer io.Writer) error) (io.ReadCloser, error) {
 	return h.middleware(func(ctx context.Context, path string, notification bool, callback func(writer io.Writer) error) (io.ReadCloser, error) {
 		buffer := bytes.NewBuffer(nil)

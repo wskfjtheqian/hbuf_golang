@@ -3,8 +3,10 @@ package hservice
 import (
 	"context"
 	"crypto/tls"
+	"maps"
 
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hutl"
 )
 
 type Config struct {
@@ -51,10 +53,8 @@ func (c *Config) Equal(other *Config) bool {
 		return false
 	}
 
-	if c.Server.Equal(other.Server) && c.Client.Equal(other.Client) && c.Codec == other.Codec && c.Transport == other.Transport {
-		return true
-	}
-	return false
+	return c.Server.Equal(other.Server) && c.Client.Equal(other.Client) &&
+		hutl.Equal(c.Codec, other.Codec) && hutl.Equal(c.Transport, other.Transport)
 }
 
 // Validate 检查配置是否有效
@@ -128,10 +128,8 @@ func (h *Http) Equal(other *Http) bool {
 	if h == nil || other == nil {
 		return false
 	}
-	if !(h.Hostname == other.Hostname && h.Address == other.Address && h.Crt == other.Crt && h.Key == other.Key && h.Path == other.Path) {
-		return false
-	}
-	return true
+	return hutl.Equal(h.Hostname, other.Hostname) && hutl.Equal(h.Address, other.Address) &&
+		hutl.Equal(h.Crt, other.Crt) && hutl.Equal(h.Key, other.Key) && hutl.Equal(h.Path, other.Path)
 }
 
 // Server 服务配置
@@ -167,7 +165,7 @@ func (s *Server) Equal(other *Server) bool {
 	if s == nil || other == nil {
 		return false
 	}
-	if !(s.Register == other.Register && s.Local == other.Local && s.Http.Equal(other.Http) && len(s.List) == len(other.List)) {
+	if !(s.Register == other.Register && s.Local == other.Local && s.LeaseTime == other.LeaseTime && s.Http.Equal(other.Http) && len(s.List) == len(other.List)) {
 		return false
 	}
 	for i, v := range s.List {
@@ -179,8 +177,9 @@ func (s *Server) Equal(other *Server) bool {
 }
 
 type Client struct {
-	Find   bool                `yaml:"Find"` //是否开启服务发现功能
-	Server map[string][]string `yaml:"Server"`
+	Required map[string]bool     `yaml:"-"`    // 按当前角色覆盖 WithRequired，未指定的服务保留注册时的设置。
+	Find     bool                `yaml:"Find"` //是否开启服务发现功能
+	Server   map[string][]string `yaml:"Server"`
 }
 
 func (c *Client) Validate(ctx context.Context) bool {
@@ -200,15 +199,16 @@ func (c *Client) Equal(other *Client) bool {
 	if c == nil || other == nil {
 		return false
 	}
-	if !(c.Find == other.Find && len(c.Server) == len(other.Server)) {
+	if c.Find != other.Find || len(c.Server) != len(other.Server) || !maps.Equal(c.Required, other.Required) {
 		return false
 	}
 	for k, v := range c.Server {
-		if len(v) != len(other.Server[k]) {
+		items, ok := other.Server[k]
+		if !ok || len(v) != len(items) {
 			return false
 		}
 		for i, val := range v {
-			if val != other.Server[k][i] {
+			if val != items[i] {
 				return false
 			}
 		}
