@@ -159,7 +159,9 @@ func (t *H2FramerTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		st.fail(ctx.Err())
 		return nil, ctx.Err()
 	case <-cc.done:
-		return nil, cc.connErr()
+		if !st.finished.Load() {
+			return nil, cc.connErr()
+		}
 	}
 
 	st.mu.Lock()
@@ -907,15 +909,19 @@ func (b *framerBody) Read(p []byte) (int, error) {
 			return n, nil
 		}
 		select {
+		// 连接关闭时已完成的流可能还有缓存数据，未完成的流由 failAll 通知。
 		case chunk, ok := <-st.chunks:
 			if !ok {
-				return 0, io.EOF
+				select {
+				case err := <-st.errCh:
+					return 0, err
+				default:
+					return 0, io.EOF
+				}
 			}
 			st.cur = chunk
 		case err := <-st.errCh:
 			return 0, err
-		case <-st.cc.done:
-			return 0, st.cc.connErr()
 		}
 	}
 }

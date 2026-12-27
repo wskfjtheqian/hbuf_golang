@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
@@ -192,23 +191,8 @@ func (a *App) Exec(ctx context.Context, fn func(ctx context.Context) error) erro
 }
 
 func (a *App) Run(fn func(ctx context.Context) error) {
-	// 1. 创建可取消的 context
-	ctx, cancel := context.WithCancel(a.ctx)
-	defer cancel()
-
-	go func() {
-		quit := make(chan os.Signal, 1)
-		signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
-		select {
-		case <-ctx.Done():
-			break
-		case <-quit:
-			hlog.Info(a.ctx, "shutdown server ...")
-			cancel()
-			break
-		}
-	}()
+	ctx, stop := signal.NotifyContext(a.ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	mainCtx, mainCancel := context.WithCancel(a.ctx)
 	defer mainCancel()
@@ -219,20 +203,23 @@ func (a *App) Run(fn func(ctx context.Context) error) {
 	}
 
 	<-ctx.Done()
+	hlog.Info(a.ctx, "shutdown server ...")
 	shutdownCtx, shutdownCancel := context.WithTimeout(hlog.WithContext(context.Background(), hlog.FromContext(a.ctx)), a.closeDuration)
 	defer shutdownCancel()
 
-	// 先关闭第一批（如流量）
+	// 先退出就绪状态，避免注销等待 etcd 时仍被探针判为可用。
+	a.health.SetShuttingDown()
 	err = a.service.Deregister(shutdownCtx)
 	if err != nil {
 		hlog.Error(a.ctx, "Deregister failed: %v", err)
 	}
 
-	a.health.SetShuttingDown()
-
 	// 等待流量摘除（给 K8S 时间更新 Endpoint）
 	hlog.Info(ctx, "waiting %s for traffic to drain...", (a.closeDuration / 2).String())
-	time.Sleep((a.closeDuration / 2))
+	select {
+	case <-time.After(a.closeDuration / 2):
+	case <-shutdownCtx.Done():
+	}
 
 	mainCancel()
 

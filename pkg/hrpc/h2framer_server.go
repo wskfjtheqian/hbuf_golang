@@ -104,6 +104,9 @@ func (h *H2Server) Serve(listener net.Listener) error {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			select {
 			case <-h.done:
 				return nil
@@ -158,10 +161,20 @@ func (h *H2Server) Shutdown(ctx context.Context) error {
 	h.mu.Unlock()
 
 	for _, cc := range conns {
-		cc.shutdown(errors.New("hrpc: h2 server shutdown"))
+		// 老客户端收到 GOAWAY 会取消所有流，先等已接收的请求写完响应。
+		if cc.streamNum.Load() == 0 {
+			cc.shutdown(http.ErrServerClosed)
+		}
 	}
 	for _, cc := range conns {
-		cc.wait()
+		select {
+		case <-cc.done:
+		case <-ctx.Done():
+			for _, conn := range conns {
+				conn.shutdown(ctx.Err())
+			}
+			return ctx.Err()
+		}
 	}
 	return h.srv.Shutdown(ctx)
 }
@@ -466,12 +479,36 @@ func (cc *h2ServerConn) handleHeaders(f *http2.MetaHeadersFrame) {
 		st.header.Add(hf.Name, hf.Value)
 	}
 	st.sendWin.Store(cc.peerInitialWin.Load())
-	cc.streams.Store(st.id, st)
+	// 先占用流计数再检查关停，避免 Shutdown 把正在接入的连接判为空闲。
 	cc.streamNum.Add(1)
+	select {
+	case <-cc.hs.done:
+		cc.resetStream(st.id, http2.ErrCodeRefusedStream)
+		cc.releaseStream()
+		return
+	default:
+	}
+	cc.streams.Store(st.id, st)
+	if cc.isClosed() {
+		st.finish()
+		return
+	}
 	if f.StreamEnded() {
-		close(st.bodyCh)
+		st.endBody()
 	}
 	go cc.runStream(st)
+}
+
+// releaseStream 在排空最后一条流后关闭连接。
+func (cc *h2ServerConn) releaseStream() {
+	cc.streamNum.Add(^uint32(0))
+	select {
+	case <-cc.hs.done:
+		if cc.streamNum.Load() == 0 {
+			cc.shutdown(http.ErrServerClosed)
+		}
+	default:
+	}
 }
 
 // handleData 处理请求 DATA:投递数据并回补流控窗口。
@@ -554,6 +591,7 @@ func (st *serverStream) setCancel(c context.CancelFunc) {
 
 // fail 取消流的 handler 上下文。
 func (st *serverStream) fail(err error) {
+	st.aborted.Store(true)
 	st.cancelMu.Lock()
 	c := st.cancel
 	st.cancelMu.Unlock()
@@ -562,14 +600,13 @@ func (st *serverStream) fail(err error) {
 	}
 }
 
-// finish 结束流:从连接移除并关闭 body 通道。
+// finish 移除流并通知读协程停止投递请求体。
 func (st *serverStream) finish() {
 	st.finishOnce.Do(func() {
 		st.finished.Store(true)
-		st.endBody()
 		st.cc.streams.Delete(st.id)
-		st.cc.streamNum.Add(^uint32(0))
 		close(st.finishCh)
+		st.cc.releaseStream()
 	})
 }
 
@@ -700,6 +737,22 @@ type srvWriteItem struct {
 func (cc *h2ServerConn) writeLoop() {
 	var wbuf bytes.Buffer
 	fr := http2.NewFramer(&wbuf, nil)
+	// END_STREAM 进入缓冲区时响应还没有发出，实际写完才释放流。
+	var completed []*serverStream
+	flush := func() bool {
+		cc.lastActive.Store(time.Now().UnixNano())
+		if err := writeAll(cc.nc, wbuf.Bytes()); err != nil {
+			cc.shutdown(err)
+			return false
+		}
+		wbuf.Reset()
+		for _, st := range completed {
+			st.finish()
+		}
+		clear(completed)
+		completed = completed[:0]
+		return true
+	}
 	var leftovers []*srvWriteItem
 	var streamWindow, controlWindow time.Duration // 流帧/控制帧批次各自独立窗口
 	hasStream := false                            // 当前缓冲是否含流帧,决定吸收窗口档位
@@ -734,13 +787,9 @@ func (cc *h2ServerConn) writeLoop() {
 				continue
 			}
 			// 吸收窗口内无新条目,flush 合并缓冲
-			cc.lastActive.Store(time.Now().UnixNano())
-			if err := writeAll(cc.nc, wbuf.Bytes()); err != nil {
-				wbuf.Reset()
-				cc.shutdown(err)
+			if !flush() {
 				return
 			}
-			wbuf.Reset()
 			streamWindow, controlWindow = 0, 0 // flush 后窗口归零
 			hasStream = false
 			continue
@@ -764,13 +813,13 @@ func (cc *h2ServerConn) writeLoop() {
 				cc.writeHeaderBlock(fr, st, item.endStream && len(item.data) == 0)
 				st.headerWritten = true
 				if item.endStream && len(item.data) == 0 {
-					st.finish()
+					completed = append(completed, st)
 					continue
 				}
 			}
 			if cc.writeData(fr, st, item) {
 				if item.endStream {
-					st.finish()
+					completed = append(completed, st)
 				}
 			} else {
 				// 窗口不足,延后等待 WINDOW_UPDATE
@@ -779,26 +828,18 @@ func (cc *h2ServerConn) writeLoop() {
 			if wbuf.Len() >= defaultMaxBatchBytes {
 				// 批量达到上限,未处理的条目延后到下一批
 				leftovers = append(leftovers, batch[i+1:]...)
-				cc.lastActive.Store(time.Now().UnixNano())
-				if err := writeAll(cc.nc, wbuf.Bytes()); err != nil {
-					wbuf.Reset()
-					cc.shutdown(err)
+				if !flush() {
 					return
 				}
-				wbuf.Reset()
 				break
 			}
 		}
 		if len(leftovers) > 0 {
 			// 存在流控阻塞条目:flush 已合并帧,等待 WINDOW_UPDATE 唤醒后继续
 			if wbuf.Len() > 0 {
-				cc.lastActive.Store(time.Now().UnixNano())
-				if err := writeAll(cc.nc, wbuf.Bytes()); err != nil {
-					wbuf.Reset()
-					cc.shutdown(err)
+				if !flush() {
 					return
 				}
-				wbuf.Reset()
 			}
 			select {
 			case <-cc.queue.wake:

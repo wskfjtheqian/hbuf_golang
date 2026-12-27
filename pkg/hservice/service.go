@@ -179,6 +179,7 @@ type Service struct {
 
 	keepMu     sync.Mutex
 	keepCancel context.CancelFunc
+	keepWG     sync.WaitGroup
 }
 
 // SetConfig 设置配置
@@ -197,12 +198,7 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 
 	// 清理旧配置的资源：注销旧 key、关闭旧 session、停止旧 keepSession。
 	// 不清理则旧 key 的租约被旧 session 持续续约，永久残留在注册中心。
-	s.keepMu.Lock()
-	if s.keepCancel != nil {
-		s.keepCancel()
-		s.keepCancel = nil
-	}
-	s.keepMu.Unlock()
+	s.stopKeepSession()
 	if oldAddr := s.GetServerAddr(); oldAddr != "" {
 		if client, err := s.etcd.GetClient(); err == nil {
 			_, _ = client.Delete(ctx, ProtocolName+oldAddr, clientv3.WithPrefix())
@@ -257,22 +253,17 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 		return err
 	}
 
-	// 替换旧的 keepSession 守护协程，避免多次 SetConfig 后重复注册
-	keepCtx, keepCancel := context.WithCancel(ctx)
-	s.keepMu.Lock()
-	if s.keepCancel != nil {
-		s.keepCancel()
+	if cfg.Server.Register {
+		keepCtx, cancel := context.WithCancel(ctx)
+		s.keepMu.Lock()
+		s.keepCancel = cancel
+		s.keepWG.Go(func() { s.keepSession(keepCtx) })
+		s.keepMu.Unlock()
 	}
-	s.keepCancel = keepCancel
-	s.keepMu.Unlock()
-	go s.keepSession(keepCtx)
 
 	if cfg.Client != nil && cfg.Client.Find {
 		go func() {
-			err := s.Discovery(ctx)
-			if err.Error() == "context canceled" {
-				hlog.Warn(ctx, "discovery service failed: %s", err.Error())
-			} else {
+			if err := s.Discovery(ctx); err != nil && !errors.Is(err, context.Canceled) {
 				hlog.Error(ctx, "discovery service failed: %s", err)
 			}
 		}()
@@ -303,23 +294,33 @@ func (s *Service) SetConfig(ctx context.Context, cfg *Config) error {
 	return nil
 }
 
-// 守护 session
+// 主动下线前先停止重注册，等待可能已发起的 Put 返回后再删除服务。
+func (s *Service) stopKeepSession() {
+	s.keepMu.Lock()
+	defer s.keepMu.Unlock()
+	if s.keepCancel != nil {
+		s.keepCancel()
+		s.keepWG.Wait()
+		s.keepCancel = nil
+	}
+}
+
 func (s *Service) keepSession(ctx context.Context) {
 	for {
+		if session := s.session.Load(); session != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-session.Done():
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		default:
-			session := s.session.Load()
-			if session != nil {
-				<-session.Done()
-			}
-
-			time.Sleep(time.Second * 2)
-			err := s.Register(ctx)
-			if err != nil {
-				hlog.Error(ctx, "register service failed: %s", err)
-			}
+		case <-time.After(2 * time.Second):
+		}
+		if err := s.Register(ctx); err != nil && ctx.Err() == nil {
+			hlog.Error(ctx, "register service failed: %s", err)
 		}
 	}
 }
@@ -348,7 +349,12 @@ func (s *Service) Register(ctx context.Context) error {
 		leaseTime = 5
 	}
 
-	session, err := concurrency.NewSession(client, concurrency.WithTTL(int(leaseTime)))
+	// 申请租约时可被注销打断，续租和释放仍由 session 管理。
+	lease, err := client.Grant(ctx, leaseTime)
+	if err != nil {
+		return herror.Wrap(err)
+	}
+	session, err := concurrency.NewSession(client, concurrency.WithLease(lease.ID), concurrency.WithTTL(int(leaseTime)))
 	if err != nil {
 		return herror.Wrap(err)
 	}
@@ -376,12 +382,14 @@ func (s *Service) Register(ctx context.Context) error {
 			name := ProtocolName + info.Addr + "/" + key
 			value, err := json.Marshal(info)
 			if err != nil {
+				session.Orphan()
 				return err
 			}
 
 			// 注册服务到etcd
 			_, err = client.Put(ctx, name, string(value), clientv3.WithLease(session.Lease()))
 			if err != nil {
+				session.Orphan()
 				return err
 			}
 
@@ -395,6 +403,7 @@ func (s *Service) Register(ctx context.Context) error {
 
 // Deregister 注销服务从注册中心
 func (s *Service) Deregister(ctx context.Context) error {
+	s.stopKeepSession()
 	// 获取etcd客户端
 	client, err := s.etcd.GetClient()
 	if err != nil {
@@ -407,21 +416,20 @@ func (s *Service) Deregister(ctx context.Context) error {
 		return herror.NewError("server addr is empty, deregister aborted")
 	}
 
-	// 注销服务
-	name := ProtocolName + addr
-	_, err = client.Delete(ctx, name, clientv3.WithPrefix())
-	if err != nil {
+	// 停止续租，即使 etcd 暂时不可用，旧地址也会在租约到期后消失。
+	session := s.session.Swap(nil)
+	if session != nil {
+		session.Orphan()
+	}
+	if _, err := client.Delete(ctx, ProtocolName+addr+"/", clientv3.WithPrefix()); err != nil {
 		return err
 	}
-	hlog.Info(ctx, "deregister service ")
-	defer func() {
-		hlog.Info(ctx, "deregister service success")
-	}()
-	// 释放租约
-	session := s.session.Load()
 	if session != nil {
-		return session.Close()
+		if _, err := client.Revoke(ctx, session.Lease()); err != nil {
+			return err
+		}
 	}
+	hlog.Info(ctx, "deregister service success")
 	return nil
 }
 
@@ -880,21 +888,19 @@ func (s *Service) checkSubscribe(ctx context.Context) {
 }
 
 func (s *Service) Shutdown(ctx context.Context) error {
-	// 停止 keepSession 守护协程
-	s.keepMu.Lock()
-	if s.keepCancel != nil {
-		s.keepCancel()
-		s.keepCancel = nil
+	s.stopKeepSession()
+	// 直接调用 Shutdown 时也要释放注册租约。App 已注销的实例不会重复删除。
+	if s.session.Load() != nil {
+		if err := s.Deregister(ctx); err != nil {
+			hlog.Error(ctx, "deregister service failed: %s", err)
+		}
 	}
-	s.keepMu.Unlock()
-
-	// 关闭 H2Framer 服务（内部会等待在途请求完成）
 	if h2Server := s.h2Server.Swap(nil); h2Server != nil {
-		_ = h2Server.Shutdown(ctx)
-	}
-	// 关闭监听器，使 H2Framer Serve 的 Accept 循环退出
-	if listen := s.listen.Load(); listen != nil {
-		_ = (*listen).Close()
+		// 先停止接收新连接，再等待已建立连接上的在途请求。
+		if listen := s.listen.Load(); listen != nil {
+			_ = (*listen).Close()
+		}
+		return h2Server.Shutdown(ctx)
 	}
 
 	server := s.httpServer.Swap(nil)

@@ -170,7 +170,7 @@ func (e *Etcd) SetConfig(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	e.session.Store(session)
-	go e.watchSession(client)
+	go e.watchSession(client, session)
 	return err
 }
 
@@ -200,17 +200,32 @@ func (e *Etcd) GetSession() (*concurrency.Session, error) {
 	return session, nil
 }
 
-func (e *Etcd) watchSession(client *clientv3.Client) {
+func (e *Etcd) watchSession(client *clientv3.Client, session *concurrency.Session) {
 	for {
-		<-e.session.Load().Done()
+		select {
+		case <-client.Ctx().Done():
+			return
+		case <-session.Done():
+		}
 
+		if client.Ctx().Err() != nil {
+			return
+		}
 		for {
-			session, err := concurrency.NewSession(client)
+			next, err := concurrency.NewSession(client)
 			if err == nil {
-				e.session.Store(session)
+				if !e.session.CompareAndSwap(session, next) {
+					next.Orphan()
+					return
+				}
+				session = next
 				break
 			}
-			time.Sleep(time.Second)
+			select {
+			case <-client.Ctx().Done():
+				return
+			case <-time.After(time.Second):
+			}
 		}
 	}
 }

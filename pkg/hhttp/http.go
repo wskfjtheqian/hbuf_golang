@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
@@ -36,11 +35,13 @@ func WithListenConfig(lc net.ListenConfig) Option {
 
 type Http struct {
 	mux         http.ServeMux
-	http        atomic.Pointer[http.Server]
-	config      atomic.Pointer[Config]
+	mu          sync.Mutex
+	http        *http.Server
+	listener    net.Listener
+	config      *Config
 	lc          net.ListenConfig
-	init        chan bool
-	isInit      atomic.Pointer[bool]
+	isInit      bool
+	closed      bool
 	log         *hlog.Logger
 	builderPool sync.Pool
 	newContext  func() context.Context
@@ -50,8 +51,7 @@ func NewHttp(options ...Option) *Http {
 	hlog.SetLevelName(LogHTTP, "HTTP")
 
 	ret := &Http{
-		init: make(chan bool, 1),
-		log:  hlog.NewLogger("", hlog.LstdFlags),
+		log: hlog.NewLogger("", hlog.LstdFlags),
 		builderPool: sync.Pool{
 			New: func() any {
 				return &strings.Builder{}
@@ -61,7 +61,6 @@ func NewHttp(options ...Option) *Http {
 			Control: controlSocket,
 		},
 	}
-	ret.isInit.Store(hutl.ToPointer(false))
 	for _, option := range options {
 		option(ret)
 	}
@@ -70,13 +69,23 @@ func NewHttp(options ...Option) *Http {
 }
 
 func (a *Http) IsOpen() bool {
-	return a.config.Load() != nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.closed && a.http != nil
 }
 
 func (a *Http) Init(ctx context.Context) {
-	a.isInit.Store(hutl.ToPointer(true))
-	a.init <- true
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.isInit || a.closed {
+		return
+	}
+	a.isInit = true
+	if a.http != nil {
+		go a.serve(ctx, a.http, a.listener, a.config)
+	}
 }
+
 func (a *Http) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
 	a.mux.HandleFunc(pattern, handler)
 }
@@ -87,58 +96,57 @@ func (a *Http) Handle(pattern string, handler http.Handler) {
 
 // SetConfig 设置配置
 func (a *Http) SetConfig(ctx context.Context, conf *Config) error {
-	if a.config.Load().Equal(conf) {
-		return nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return http.ErrServerClosed
 	}
-	if nil == conf {
-		h := a.http.Swap(nil)
-		if h != nil {
-			_ = h.Close()
-			hlog.Info(ctx, "close old http connection")
-		}
+	if a.config.Equal(conf) {
 		return nil
 	}
 
-	listener, err := a.lc.Listen(ctx, "tcp", *conf.Addr)
-	if err != nil {
-		hlog.Error(ctx, "Listen server failed with '%s'\n", err)
-		return nil
-	}
-
-	go func() {
-		if !*a.isInit.Load() {
-			<-a.init
-		}
-
-		h := &http.Server{
-			Handler: a,
-		}
+	var listener net.Listener
+	if conf != nil {
 		var err error
-		if conf.Crt != nil && conf.Key != nil {
-			hlog.Info(ctx, "Open https server, addr: %s", *conf.Addr)
-			err = h.ServeTLS(listener, *conf.Crt, *conf.Key)
-		} else {
-			hlog.Info(ctx, "Open http server, addr: %s", *conf.Addr)
-			err = h.Serve(listener)
-		}
+		listener, err = a.lc.Listen(ctx, "tcp", *conf.Addr)
 		if err != nil {
-			if errors.Is(err, http.ErrServerClosed) {
-				hlog.Info(ctx, "Server closed %s", *conf.Addr)
-			} else {
-				hlog.Error(ctx, "Listen server failed with '%s'\n", err)
-			}
-			_ = listener.Close()
-			return
+			hlog.Error(ctx, "Listen server failed with '%s'\n", err)
+			return err
 		}
+	}
 
-		h = a.http.Swap(nil)
-		if h != nil {
-			_ = h.Close()
+	if a.http != nil {
+		_ = a.http.Close()
+		_ = a.listener.Close()
+		a.http = nil
+		hlog.Info(ctx, "close old http connection")
+	}
+	a.config, a.listener = conf, listener
+	if conf != nil {
+		a.http = &http.Server{Handler: a}
+		if a.isInit {
+			go a.serve(ctx, a.http, listener, conf)
 		}
-	}()
-
-	a.config.Store(conf)
+	}
 	return nil
+}
+
+// serve 使用启动时保存的实例，避免切换配置时关闭新的监听器。
+func (a *Http) serve(ctx context.Context, h *http.Server, listener net.Listener, conf *Config) {
+	defer listener.Close()
+	var err error
+	if conf.Crt != nil && conf.Key != nil {
+		hlog.Info(ctx, "Open https server, addr: %s", *conf.Addr)
+		err = h.ServeTLS(listener, *conf.Crt, *conf.Key)
+	} else {
+		hlog.Info(ctx, "Open http server, addr: %s", *conf.Addr)
+		err = h.Serve(listener)
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		hlog.Info(ctx, "Server closed %s", *conf.Addr)
+	} else {
+		hlog.Error(ctx, "Listen server failed with '%s'\n", err)
+	}
 }
 
 type ResponseWriter struct {
@@ -231,6 +239,7 @@ func (a *Http) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 
 	log := a.builderPool.Get().(*strings.Builder)
 	log.Reset()
+	defer a.builderPool.Put(log)
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -269,12 +278,14 @@ func (a *Http) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	log.WriteString("] ")
 
 	a.mux.ServeHTTP(w, request.WithContext(WithContext(ctx, w, request)))
-	a.builderPool.Put(log)
 }
 
 // Shutdown 优雅关闭 HTTP 服务
 func (a *Http) Shutdown(ctx context.Context) error {
-	h := a.http.Load()
+	a.mu.Lock()
+	a.closed = true
+	h, listener := a.http, a.listener
+	a.mu.Unlock()
 	if h == nil {
 		return nil
 	}
@@ -282,5 +293,11 @@ func (a *Http) Shutdown(ctx context.Context) error {
 	defer func() {
 		hlog.Info(ctx, "http server closed")
 	}()
-	return h.Shutdown(ctx)
+	// Init 前或 Serve 尚未接管监听器时，Shutdown 自身不会关闭端口。
+	defer listener.Close()
+	if err := h.Shutdown(ctx); err != nil {
+		_ = h.Close()
+		return err
+	}
+	return nil
 }
