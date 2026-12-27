@@ -66,6 +66,6 @@ func generateConfig(ctx context.Context, config string, keyVal map[string]any) (
 	}
 
 	config = w.String()
-	hlog.Debug(ctx, "config change:\n"+config)
+	hlog.Debug(ctx, "config change:\n%s", config)
 	return config, nil
 }
