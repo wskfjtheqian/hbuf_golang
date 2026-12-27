@@ -3,6 +3,9 @@ package hcfg
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"sync/atomic"
+	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/herror"
@@ -11,15 +14,19 @@ import (
 
 type fileConfig struct {
 	path     string
-	value    string
+	value    atomic.Pointer[string]
 	onChange OnChange
 	hostname string
 	watcher  *fsnotify.Watcher
+	watchErr error
 	keyVal   map[string]any
 }
 
 func (c *fileConfig) Yaml() string {
-	return c.value
+	if value := c.value.Load(); value != nil {
+		return *value
+	}
+	return ""
 }
 
 func (c *fileConfig) CheckConfig() int {
@@ -37,73 +44,97 @@ func NewFileConfig(ctx context.Context, hostname string, path string, val map[st
 	}
 	return &fileConfig{
 		watcher:  watcher,
+		watchErr: err,
 		hostname: hostname,
 		path:     path,
 		keyVal:   val,
 	}
 }
+
 func (c *fileConfig) Close(ctx context.Context) error {
+	if c.watcher == nil {
+		return nil
+	}
 	return c.watcher.Close()
 }
 
 func (c *fileConfig) Watch(ctx context.Context) error {
-	if 0 == len(c.value) {
-		buffer, err := os.ReadFile(c.path)
-		if err != nil {
-			return herror.Wrap(err)
-		}
-		c.value = string(buffer)
-		if nil != c.onChange {
-			config, err := generateConfig(ctx, c.value, c.keyVal)
-			if err != nil {
-				return herror.Wrap(err)
-			}
-			err = c.onChange(ctx, config)
-			if err != nil {
-				return err
-			}
-		}
+	if c.watchErr != nil {
+		return c.watchErr
 	}
-	go func() {
-		hlog.Info(ctx, "start watch config file: %s", c.path)
-		for {
-			ctx1 := hlog.WithContext(ctx, "")
-			select {
-			case event, ok := <-c.watcher.Events:
-				if !ok {
-					return
-				}
-				if event.Op&event.Op == fsnotify.Write {
-					hlog.Info(ctx1, "config file change: %s", c.path)
-					buffer, err := os.ReadFile(c.path)
-					if err != nil {
-						hlog.Error(ctx1, "read config file error: %s", c.path)
-						return
-					}
-					value := string(buffer)
-					if value != c.value && nil != c.onChange {
-						config, err := generateConfig(ctx1, value, c.keyVal)
-						if err != nil {
-							herror.PrintStack(ctx1, err)
-							return
-						}
-						c.onChange(ctx1, config)
-					}
-					c.value = value
-				}
-			case err, ok := <-c.watcher.Errors:
-				if !ok {
-					return
-				}
-				hlog.Error(ctx1, "watch error: %s", err)
-			case <-ctx1.Done():
-				return
-			}
-		}
-	}()
-	err := c.watcher.Add(c.path)
-	if err != nil {
+	// 先监听父目录再读取，避免首次回调期间漏掉替换，也不依赖原文件的生命周期。
+	if err := c.watcher.Add(filepath.Dir(c.path)); err != nil {
+		c.Close(ctx)
 		return err
 	}
+	if err := c.load(ctx); err != nil {
+		c.Close(ctx)
+		return err
+	}
+	go c.watchChanges(ctx)
 	return nil
+}
+
+func (c *fileConfig) load(ctx context.Context) error {
+	buffer, err := os.ReadFile(c.path)
+	if err != nil {
+		return herror.Wrap(err)
+	}
+	value := string(buffer)
+	old := c.value.Load()
+	if old != nil && *old == value {
+		return nil
+	}
+	if c.onChange != nil {
+		config, err := generateConfig(ctx, value, c.keyVal)
+		if err != nil {
+			return err
+		}
+		if err := c.onChange(ctx, config); err != nil {
+			return err
+		}
+	}
+	c.value.Store(&value)
+	if old != nil {
+		hlog.Info(ctx, "config file changed: %s", c.path)
+	}
+	return nil
+}
+
+func (c *fileConfig) watchChanges(ctx context.Context) {
+	defer c.Close(ctx)
+	hlog.Info(ctx, "start watch config file: %s", c.path)
+	path := filepath.Clean(c.path)
+	var reload <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case event, ok := <-c.watcher.Events:
+			if !ok {
+				return
+			}
+			// 重命名移入目录会在目标路径产生 Create，普通覆盖产生 Write。
+			if filepath.Clean(event.Name) != path || !event.Has(fsnotify.Create|fsnotify.Write) {
+				continue
+			}
+		case err, ok := <-c.watcher.Errors:
+			if !ok {
+				return
+			}
+			hlog.Error(ctx, "watch error: %s", err)
+		case <-reload:
+			reload = nil
+			if ctx.Err() != nil {
+				return
+			}
+			ctx1 := hlog.WithContext(ctx, "")
+			if err := c.load(ctx1); err != nil {
+				hlog.Error(ctx1, "reload config file %s failed: %v", c.path, err)
+			}
+			continue
+		}
+		// 合并临时文件替换或连续写入产生的一批事件。
+		reload = time.After(100 * time.Millisecond)
+	}
 }
