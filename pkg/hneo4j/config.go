@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hlog"
+	"github.com/wskfjtheqian/hbuf_golang/pkg/hutl"
 )
 
 // 默认配置常量（参考 NATS DefaultTimeout 等设计）
@@ -67,15 +68,15 @@ func (c *Config) Equal(other *Config) bool {
 		return false
 	}
 
-	return c.Addr == other.Addr &&
-		c.Username == other.Username &&
-		c.Password == other.Password &&
-		c.Database == other.Database &&
-		c.MaxConnectionPoolSize == other.MaxConnectionPoolSize &&
-		c.ConnectionAcquisitionTimeout == other.ConnectionAcquisitionTimeout &&
-		c.MaxConnectionLifetime == other.MaxConnectionLifetime &&
-		c.SocketConnectTimeout == other.SocketConnectTimeout &&
-		c.SocketKeepalive == other.SocketKeepalive
+	return hutl.Equal(c.Addr, other.Addr) &&
+		hutl.Equal(c.Username, other.Username) &&
+		hutl.Equal(c.Password, other.Password) &&
+		hutl.Equal(c.Database, other.Database) &&
+		hutl.Equal(c.MaxConnectionPoolSize, other.MaxConnectionPoolSize) &&
+		hutl.Equal(c.ConnectionAcquisitionTimeout, other.ConnectionAcquisitionTimeout) &&
+		hutl.Equal(c.MaxConnectionLifetime, other.MaxConnectionLifetime) &&
+		hutl.Equal(c.SocketConnectTimeout, other.SocketConnectTimeout) &&
+		hutl.Equal(c.SocketKeepalive, other.SocketKeepalive)
 }
 
 // durationVal 辅助函数：指针非nil且>0返回时间值，否则返回默认值
