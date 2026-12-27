@@ -3,7 +3,9 @@ package hhttp
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
+	"maps"
 	"net"
 	"net/http"
 	"reflect"
@@ -39,6 +41,8 @@ type Http struct {
 	mu          sync.Mutex // 串行切换服务与监听器，读取生效配置无需加锁
 	http        *http.Server
 	listener    net.Listener
+	cert        *certificateStore
+	draining    map[*http.Server]chan struct{}
 	config      atomic.Pointer[Config]
 	lc          net.ListenConfig
 	isInit      bool
@@ -52,7 +56,8 @@ func NewHttp(options ...Option) *Http {
 	hlog.SetLevelName(LogHTTP, "HTTP")
 
 	ret := &Http{
-		log: hlog.NewLogger("", hlog.LstdFlags),
+		log:      hlog.NewLogger("", hlog.LstdFlags),
+		draining: make(map[*http.Server]chan struct{}),
 		builderPool: sync.Pool{
 			New: func() any {
 				return &strings.Builder{}
@@ -81,7 +86,7 @@ func (a *Http) Init(ctx context.Context) {
 	}
 	a.isInit = true
 	if a.http != nil {
-		go a.serve(ctx, a.http, a.listener, a.config.Load())
+		go a.serve(ctx, a.http, a.listener, a.config.Load(), a.cert)
 	}
 }
 
@@ -100,12 +105,39 @@ func (a *Http) SetConfig(ctx context.Context, conf *Config) error {
 	if a.closed {
 		return http.ErrServerClosed
 	}
-	if a.config.Load().Equal(conf) {
+	old := a.config.Load()
+	if old.Equal(conf) {
+		if a.cert != nil {
+			// 显式重载相同配置时立即检查文件，不必等待下一次轮询。
+			_, err := a.cert.reload()
+			return err
+		}
 		return nil
 	}
 
+	var server *http.Server
+	var cert *certificateStore
 	var listener net.Listener
 	if conf != nil {
+		server = &http.Server{Handler: a}
+		if conf.Crt != nil || conf.Key != nil {
+			if conf.Crt == nil || conf.Key == nil {
+				return errors.New("https: both Crt and Key are required")
+			}
+			next, err := loadCertificate(*conf.Crt, *conf.Key, nil)
+			if err != nil {
+				return err
+			}
+			// 同地址换证书只影响后续握手，不重新绑定端口。
+			if a.cert != nil && *old.Addr == *conf.Addr {
+				a.cert.current.Store(next)
+				a.config.Store(conf)
+				return nil
+			}
+			cert = new(certificateStore)
+			cert.current.Store(next)
+			server.TLSConfig = &tls.Config{GetCertificate: cert.getCertificate}
+		}
 		var err error
 		listener, err = a.lc.Listen(ctx, "tcp", *conf.Addr)
 		if err != nil {
@@ -115,34 +147,49 @@ func (a *Http) SetConfig(ctx context.Context, conf *Config) error {
 	}
 
 	if a.http != nil {
-		_ = a.http.Close()
-		_ = a.listener.Close()
-		a.http = nil
-		hlog.Info(ctx, "close old http connection")
+		a.drain()
 	}
-	a.listener = listener
-	if conf != nil {
-		a.http = &http.Server{Handler: a}
-	}
+	a.http, a.listener, a.cert = server, listener, cert
 	a.config.Store(conf)
 	if a.isInit && a.http != nil {
-		go a.serve(ctx, a.http, listener, conf)
+		go a.serve(ctx, a.http, listener, conf, cert)
 	}
 	return nil
 }
 
+// drain 停止旧监听，后台等待在途请求完成。调用时持有 a.mu。
+func (a *Http) drain() {
+	_ = a.listener.Close()
+	if !a.isInit {
+		return
+	}
+	h := a.http
+	done := make(chan struct{})
+	a.draining[h] = done
+	go func() {
+		_ = h.Shutdown(context.Background())
+		a.mu.Lock()
+		delete(a.draining, h)
+		close(done)
+		a.mu.Unlock()
+	}()
+}
+
 // serve 使用启动时保存的实例，避免切换配置时关闭新的监听器。
-func (a *Http) serve(ctx context.Context, h *http.Server, listener net.Listener, conf *Config) {
+func (a *Http) serve(ctx context.Context, h *http.Server, listener net.Listener, conf *Config, cert *certificateStore) {
 	defer listener.Close()
 	var err error
-	if conf.Crt != nil && conf.Key != nil {
+	if cert != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go cert.watch(ctx, done)
 		hlog.Info(ctx, "Open https server, addr: %s", *conf.Addr)
-		err = h.ServeTLS(listener, *conf.Crt, *conf.Key)
+		err = h.ServeTLS(listener, "", "")
 	} else {
 		hlog.Info(ctx, "Open http server, addr: %s", *conf.Addr)
 		err = h.Serve(listener)
 	}
-	if errors.Is(err, http.ErrServerClosed) {
+	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		hlog.Info(ctx, "Server closed %s", *conf.Addr)
 	} else {
 		hlog.Error(ctx, "Listen server failed with '%s'\n", err)
@@ -286,19 +333,31 @@ func (a *Http) Shutdown(ctx context.Context) error {
 	a.closed = true
 	a.config.Store(nil)
 	h, listener := a.http, a.listener
+	draining := maps.Clone(a.draining)
 	a.mu.Unlock()
-	if h == nil {
+	if h == nil && len(draining) == 0 {
 		return nil
 	}
 	hlog.Info(ctx, "http server closing")
 	defer func() {
 		hlog.Info(ctx, "http server closed")
 	}()
-	// Init 前或 Serve 尚未接管监听器时，Shutdown 自身不会关闭端口。
-	defer listener.Close()
-	if err := h.Shutdown(ctx); err != nil {
-		_ = h.Close()
-		return err
+	var err error
+	if h != nil {
+		err = h.Shutdown(ctx)
+		if err != nil {
+			_ = h.Close()
+		}
+		// Init 前或 Serve 尚未接管监听器时，Shutdown 自身不会关闭端口。
+		_ = listener.Close()
 	}
-	return nil
+	for old, done := range draining {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			_ = old.Close()
+			err = ctx.Err()
+		}
+	}
+	return err
 }
