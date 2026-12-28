@@ -1,15 +1,14 @@
 package hbuf_test
 
 import (
-	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"math"
-	"os"
-	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/shopspring/decimal"
 	"github.com/wskfjtheqian/hbuf_golang/pkg/hbuf"
 	"google.golang.org/protobuf/proto"
@@ -229,7 +228,7 @@ var pSrc = ProtoTest{
 	V56:  []float32{-math.MaxFloat32, math.MaxFloat32},
 	V57:  []float64{-math.MaxFloat64, -1.5, 0, 1.5, math.MaxFloat64},
 	V58:  []float64{-math.MaxFloat64, math.MaxFloat64},
-	V59:  []uint64{uint64(maxTime.UnixMicro()), uint64(testTime.UnixMicro()), uint64(time.Time{}.UnixMicro())},
+	V59:  []uint64{uint64(time.Time{}.UnixMicro()), uint64(testTime.UnixMicro()), uint64(maxTime.UnixMicro())},
 	V60:  []uint64{uint64(testTime.UnixMicro()), uint64(maxTime.UnixMicro())},
 	V61:  []string{decimal.Zero.String(), smallDec.String(), bigDec.String()},
 	V62:  []string{smallDec.String(), bigDec.String()},
@@ -302,86 +301,76 @@ var pSrc = ProtoTest{
 }
 
 func TestEncoderDecoder(t *testing.T) {
-	var err error
-	var pBuf []byte
 	t.Run("EncoderProto", func(t *testing.T) {
-		pBuf, err = proto.Marshal(&pSrc)
+		buf, err := proto.Marshal(&pSrc)
 		if err != nil {
-			t.Error(err.Error())
-			return
+			t.Fatal(err)
 		}
-		t.Log("EncoderProto len:", len(pBuf))
+		t.Log("EncoderProto len:", len(buf))
 	})
-
-	jText := ""
 	t.Run("EncoderJson", func(t *testing.T) {
 		buf, err := json.Marshal(&src)
 		if err != nil {
-			t.Error(err.Error() + "\n" + string(buf))
-			return
+			t.Fatal(err)
 		}
 		t.Log("EncoderJson len:", len(buf))
-		jText = string(buf)
 	})
-
-	var hBuf []byte
 	t.Run("EncoderHBuf", func(t *testing.T) {
-		hBuf, err = hbuf.Marshal(&src)
+		buf, err := hbuf.Marshal(&src)
 		if err != nil {
-			t.Error(err.Error() + "\n")
-			return
+			t.Fatal(err)
 		}
-		t.Log("EncoderHBuf len:", len(hBuf))
-		err = os.WriteFile(filepath.Join(os.TempDir(), "test.bin"), hBuf, 0666)
-		if err != nil {
-			t.Error(err.Error() + "\n")
-			return
-		}
+		t.Log("EncoderHBuf len:", len(buf))
 	})
-
-	hText := ""
-	des := HBufTest{}
 	t.Run("DecoderHBuf", func(t *testing.T) {
-		hBuf, err = os.ReadFile(filepath.Join(os.TempDir(), "test.bin"))
-		if err != nil {
-			t.Error(err.Error() + "\n")
-			return
+		// 每个方向独立准备数据，按 Go 字段比较，保留指针、空值和嵌入字段。
+		for _, in := range []hbuf.Data{&src, (*taggedHBufTest)(&src)} {
+			buf, err := hbuf.Marshal(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, viaTag := range []bool{false, true} {
+				var got HBufTest
+				var dst hbuf.Data = &got
+				if viaTag {
+					dst = (*taggedHBufTest)(&got)
+				}
+				if err := hbuf.Unmarshal(buf, dst); err != nil {
+					t.Fatalf("%T -> %T: %v", in, dst, err)
+				}
+				if diff := cmp.Diff(src, got); diff != "" {
+					t.Errorf("%T -> %T (-want +got):\n%s", in, dst, diff)
+				}
+			}
 		}
-		des = HBufTest{}
-		err = hbuf.Unmarshal(hBuf, &des)
-		if err != nil {
-			t.Error(err.Error() + "\n")
-			return
-		}
-		buf, _ := json.Marshal(&des)
-		hText = string(buf)
 	})
-	// json/v2 输出不固定 map 键序，改用 v1（map 键有序）做全量比对
-	jTextV1, _ := jsonv1.Marshal(&src)
-	hTextV1, _ := jsonv1.Marshal(&des)
-	if string(jTextV1) != string(hTextV1) {
-		t.Error("jText != hText")
-	}
-	t.Log("src:", jText)
-	t.Log("desc:", hText)
 }
 
 func BenchmarkEncoderDecoder(b *testing.B) {
 	b.ReportAllocs()
 
-	var pBuf, jBuf, hBuf []byte
+	// 单独运行解码基准时也必须提供完整输入。
+	pBuf, err := proto.Marshal(&pSrc)
+	if err != nil {
+		b.Fatal(err)
+	}
+	jBuf, err := json.Marshal(&src)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hBuf, err := hbuf.Marshal(&src)
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	b.Run("EncoderProto", func(b *testing.B) {
 		b.ReportAllocs()
-		var buf []byte
-		var err error
 		for i := 0; i < b.N; i++ {
-			buf, err = proto.Marshal(&pSrc)
+			_, err := proto.Marshal(&pSrc)
 			if err != nil {
 				b.Fatal(err)
 			}
 		}
-		pBuf = buf
 	})
 
 	b.Run("DecoderProto", func(b *testing.B) {
@@ -396,15 +385,12 @@ func BenchmarkEncoderDecoder(b *testing.B) {
 
 	b.Run("EncoderJson", func(b *testing.B) {
 		b.ReportAllocs()
-		var buf []byte
-		var err error
 		for i := 0; i < b.N; i++ {
-			buf, err = json.Marshal(&src) // 注意：json.Marshal 比 Encoder.Encode 更直接
+			_, err := json.Marshal(&src) // 注意：json.Marshal 比 Encoder.Encode 更直接
 			if err != nil {
 				b.Fatal(err)
 			}
 		}
-		jBuf = buf
 	})
 
 	b.Run("DecoderJson", func(b *testing.B) {
@@ -419,15 +405,12 @@ func BenchmarkEncoderDecoder(b *testing.B) {
 
 	b.Run("EncoderHBuf", func(b *testing.B) {
 		b.ReportAllocs()
-		var buf []byte
-		var err error
 		for i := 0; i < b.N; i++ {
-			buf, err = hbuf.Marshal(&src)
+			_, err := hbuf.Marshal(&src)
 			if err != nil {
 				b.Fatal(err)
 			}
 		}
-		hBuf = buf
 	})
 
 	b.Run("DecoderHBuf", func(b *testing.B) {
@@ -441,6 +424,12 @@ func BenchmarkEncoderDecoder(b *testing.B) {
 	})
 }
 
+type taggedExtension HBufSub1Test
+
+func (v *taggedExtension) Descriptors() hbuf.Descriptor {
+	return hbuf.ParseTypeDescriptor(reflect.TypeOf(v))
+}
+
 func TestExtend(t *testing.T) {
 	eSrc := HBufSub1Test{
 		HBufTest: src,
@@ -451,31 +440,28 @@ func TestExtend(t *testing.T) {
 		V2: new(int64(33)),
 	}
 
-	buf, err := hbuf.Marshal(&eSrc)
-	if err != nil {
-		t.Error(err.Error() + "\n")
-		return
-	}
-	des := HBufSub1Test{}
-	err = hbuf.Unmarshal(buf, &des)
-	if err != nil {
-		t.Error(err.Error() + "\n")
-		return
-	}
-
-	sJson, _ := jsonv1.Marshal(&eSrc)
-	desJson, _ := jsonv1.Marshal(&des)
-
-	t.Log(string(sJson))
-	t.Log(string(desJson))
-	if string(sJson) != string(desJson) {
-		t.Error("not equal")
-		return
+	for _, viaTag := range []bool{false, true} {
+		var des HBufSub1Test
+		var in, out hbuf.Data = &eSrc, (*taggedExtension)(&des)
+		if viaTag {
+			in, out = (*taggedExtension)(&eSrc), &des
+		}
+		buf, err := hbuf.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := hbuf.Unmarshal(buf, out); err != nil {
+			t.Fatal(err)
+		}
+		// 嵌入的 HBufTest.V1/V2 与外层同名，JSON 序列化会忽略这两个字段。
+		if diff := cmp.Diff(eSrc, des); diff != "" {
+			t.Errorf("%T -> %T (-want +got):\n%s", in, out, diff)
+		}
 	}
 }
 
 // TestTimeBoundary 验证 HBuf 时间编码的 42 位秒 + 30 位纳秒上限边界 round-trip。
-// 该时间（公元 139240 年）超出 JSON 4 位年份范围，无法参与 TestEncoderDecoder 的公平对比，故单独验证。
+// 该时间超出 JSON 4 位年份范围，无法参与 TestEncoderDecoder 的公平对比，故单独验证。
 func TestTimeBoundary(t *testing.T) {
 	hbufMaxTime := time.Unix(4398046511103, 999999999) // 42 位秒上限（0x3FFFFFFFFFF）+ 纳秒上限
 	high8Max := time.Unix(17179869183, 999999999)      // 2^34 - 1：秒高 8 位仍为 0 的最大值

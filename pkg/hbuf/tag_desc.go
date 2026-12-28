@@ -293,6 +293,9 @@ func (d *reflectListDescriptor) Encode(buf []byte, p unsafe.Pointer, id *uint16)
 	for i := 0; i < hdr.Len; i++ {
 		elemPtr := unsafe.Add(hdr.Data, uintptr(i)*d.elemSize)
 		buf = d.elem.Encode(buf, d.elem.GetValue(elemPtr), nil)
+		if buf == nil {
+			return nil
+		}
 	}
 	return buf
 }
@@ -306,7 +309,7 @@ func (d *reflectListDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, v
 	var idLen uint8
 
 	if valRead {
-		count, buf, err = DecodeUint64(buf, valueLen)
+		count, buf, err = decodeCollectionCount(buf, valueLen, 1)
 		if err != nil {
 			return buf, err
 		}
@@ -317,7 +320,7 @@ func (d *reflectListDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, v
 	if p != nil {
 		list := reflect.MakeSlice(d.sliceTyp, int(count), int(count))
 		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
@@ -337,7 +340,7 @@ func (d *reflectListDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, v
 		}
 	} else {
 		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
@@ -448,7 +451,13 @@ func (d *reflectMapDescriptor) Encode(buf []byte, p unsafe.Pointer, id *uint16) 
 		vt := reflect.New(iter.Value().Type())
 		vt.Elem().Set(iter.Value())
 		buf = d.keyDesc.Encode(buf, d.keyDesc.GetValue(kt.UnsafePointer()), nil)
+		if buf == nil {
+			return nil
+		}
 		buf = d.valDesc.Encode(buf, d.valDesc.GetValue(vt.UnsafePointer()), nil)
+		if buf == nil {
+			return nil
+		}
 	}
 	return buf
 }
@@ -462,7 +471,7 @@ func (d *reflectMapDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, va
 	var idLen uint8
 
 	if valRead {
-		count, buf, err = DecodeUint64(buf, valueLen)
+		count, buf, err = decodeCollectionCount(buf, valueLen, 2)
 		if err != nil {
 			return buf, err
 		}
@@ -473,7 +482,7 @@ func (d *reflectMapDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, va
 	m := reflect.MakeMapWithSize(d.mapTyp, int(count))
 	for i := uint64(0); i < count; i++ {
 		kt := reflect.New(d.mapTyp.Key())
-		typ, idLen, valueLen, buf, err = DecodeType(buf)
+		typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 		if err != nil {
 			return buf, err
 		}
@@ -484,7 +493,7 @@ func (d *reflectMapDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, va
 			}
 		}
 		vt := reflect.New(d.mapTyp.Elem())
-		typ, idLen, valueLen, buf, err = DecodeType(buf)
+		typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 		if err != nil {
 			return buf, err
 		}

@@ -1,6 +1,7 @@
 package hbuf
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"reflect"
@@ -36,52 +37,24 @@ func SkipValue(buf []byte, typ Type, valueLen uint8) ([]byte, error) {
 			return buf, ErrShortBuffer
 		}
 		return rest[size:], nil
-	case TList:
-		count, rest, err := DecodeUint64(buf, valueLen)
+	case TList, TMap:
+		tags := 1
+		if typ == TMap {
+			tags = 2
+		}
+		count, rest, err := decodeCollectionCount(buf, valueLen, tags)
 		if err != nil {
 			return buf, err
 		}
-		for range count {
-			elemTyp, elemIdLen, elemValLen, r, err := DecodeType(rest)
+		// 数量已按剩余字节校验，乘以每项的 TAG 数不会溢出。
+		for range int(count) * tags {
+			elemType, flag, width, r, err := decodeElementTag(rest)
 			if err != nil {
 				return buf, err
 			}
 			rest = r
-			// 元素编码为 TAG | VALUE（无 ID 字节），idLen == 1 表示元素有值
-			if elemIdLen == 1 {
-				rest, err = SkipValue(rest, elemTyp, elemValLen)
-				if err != nil {
-					return buf, err
-				}
-			}
-		}
-		return rest, nil
-	case TMap:
-		count, rest, err := DecodeUint64(buf, valueLen)
-		if err != nil {
-			return buf, err
-		}
-		for range count {
-			// key（TAG | VALUE，无 ID 字节，idLen == 1 表示有值）
-			kTyp, kIdLen, kValLen, r, err := DecodeType(rest)
-			if err != nil {
-				return buf, err
-			}
-			rest = r
-			if kIdLen == 1 {
-				rest, err = SkipValue(rest, kTyp, kValLen)
-				if err != nil {
-					return buf, err
-				}
-			}
-			// value（TAG | VALUE，无 ID 字节，idLen == 1 表示有值）
-			vTyp, vIdLen, vValLen, r, err := DecodeType(rest)
-			if err != nil {
-				return buf, err
-			}
-			rest = r
-			if vIdLen == 1 {
-				rest, err = SkipValue(rest, vTyp, vValLen)
+			if flag == 1 {
+				rest, err = SkipValue(rest, elemType, width)
 				if err != nil {
 					return buf, err
 				}
@@ -89,45 +62,9 @@ func SkipValue(buf []byte, typ Type, valueLen uint8) ([]byte, error) {
 		}
 		return rest, nil
 	case TData:
-		rest, err := skipDataBody(buf, valueLen)
-		if err != nil {
-			return buf, err
-		}
-		_, eIdLen, eValLen, r, err := DecodeType(rest)
-		if err != nil {
-			return buf, err
-		}
-		if eIdLen == 0 {
-			return r, nil
-		}
-		return skipDataBody(r, eValLen)
+		return decodeDataBody(buf, valueLen, nil, nil, nil)
 	}
 	return buf, errors.New("hbuf: unknown type")
-}
-
-func skipDataBody(buf []byte, valueLen uint8) ([]byte, error) {
-	count, rest, err := DecodeUint64(buf, valueLen)
-	if err != nil {
-		return buf, err
-	}
-	for i := uint64(0); i < count; i++ {
-		fTyp, fIdLen, fValLen, r, err := DecodeType(rest)
-		if err != nil {
-			return buf, err
-		}
-		rest = r
-		if fIdLen > 0 {
-			if len(rest) < int(fIdLen) {
-				return buf, ErrShortBuffer
-			}
-			rest = rest[fIdLen:]
-			rest, err = SkipValue(rest, fTyp, fValLen)
-			if err != nil {
-				return buf, err
-			}
-		}
-	}
-	return rest, nil
 }
 
 // ===================== Descriptor 接口 =====================
@@ -283,47 +220,49 @@ func (d *DataDescriptor) SetValue(p unsafe.Pointer) unsafe.Pointer {
 }
 
 func (d *DataDescriptor) Encode(buf []byte, p unsafe.Pointer, id *uint16) []byte {
-	count := uint64(0)
-	if id != nil {
-		if p == nil {
-			return buf
-		}
-		for _, desc := range d.fields {
-			if !desc.IsEmpty(p) {
-				count++
-			}
-		}
-		buf = WriterType(buf, TData, LengthId(*id), LengthUint(count))
-		buf = WriterId(buf, *id)
-	} else {
-		if p == nil {
-			if !d.isPtr {
-				return buf
-			}
+	if p == nil {
+		if id == nil && d.isPtr {
 			return WriterType(buf, TData, 0, 1)
 		}
-		for _, desc := range d.fields {
-			if !desc.IsEmpty(p) {
-				count++
-			}
-		}
+		return buf
+	}
+	count := fieldCount(d.fields, p)
+	if id == nil {
 		buf = WriterType(buf, TData, 1, LengthUint(count))
-	}
-
-	buf = EncodeUint64(buf, count)
-	for i, desc := range d.fields {
-		buf = desc.Encode(buf, desc.GetValue(p), &d.fieldIds[i])
-	}
-
-	count = uint64(len(d.extends))
-	if count == 0 {
-		buf = WriterType(buf, TInt, 0, LengthUint(count))
 	} else {
-		buf = WriterType(buf, TInt, 1, LengthUint(count))
-		buf = EncodeUint64(buf, count)
+		buf = WriterType(buf, TData, LengthId(*id), LengthUint(count))
+		buf = WriterId(buf, *id)
 	}
-	for i, extend := range d.extends {
-		buf = extend.Encode(buf, extend.GetValue(p), &d.extendIds[i])
+	buf = encodeFields(buf, p, count, d.fields, d.fieldIds)
+	if buf == nil {
+		return nil
+	}
+	count = fieldCount(d.extends, p)
+	if count == 0 {
+		return WriterType(buf, TInt, 0, 1)
+	}
+	buf = WriterType(buf, TInt, 1, LengthUint(count))
+	return encodeFields(buf, p, count, d.extends, d.extendIds)
+}
+
+// 普通字段与扩展字段只统计实际写入的值，空指针不占用字段计数。
+func fieldCount(fields []Descriptor, p unsafe.Pointer) uint64 {
+	var count uint64
+	for _, field := range fields {
+		if !field.IsEmpty(p) {
+			count++
+		}
+	}
+	return count
+}
+
+func encodeFields(buf []byte, p unsafe.Pointer, count uint64, fields []Descriptor, ids []uint16) []byte {
+	buf = EncodeUint64(buf, count)
+	for i, field := range fields {
+		buf = field.Encode(buf, field.GetValue(p), &ids[i])
+		if buf == nil {
+			return nil
+		}
 	}
 	return buf
 }
@@ -332,83 +271,57 @@ func (d *DataDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead 
 	if typ != TData {
 		return nil, errors.New("invalid data type")
 	}
-
-	var count uint64
-	var err error
-	var idLen uint8
-
-	if valRead {
-		count, buf, err = DecodeUint64(buf, valueLen)
-		if err != nil {
-			return buf, err
-		}
+	if !valRead {
+		return buf, nil
 	}
-
-	ptr := p
-	if p != nil {
-		if d.isPtr {
-			data := reflect.New(d.typ.Elem())
-			ptr = data.UnsafePointer()
-			*(**unsafe.Pointer)(p) = (*unsafe.Pointer)(ptr)
+	if p != nil && d.isPtr {
+		ptr := reflect.New(d.typ.Elem()).UnsafePointer()
+		rest, err := decodeDataBody(buf, valueLen, ptr, d.fieldMap, d.extendMap)
+		if err == nil {
+			*(*unsafe.Pointer)(p) = ptr
 		}
+		return rest, err
 	}
+	return decodeDataBody(buf, valueLen, p, d.fieldMap, d.extendMap)
+}
 
-	var id uint16
-	if count > 0 {
-		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
-			if err != nil {
-				return buf, err
-			}
-			id, buf, err = DecodeId(buf, idLen)
-			if err != nil {
-				return buf, err
-			}
-
-			if field, ok := d.fieldMap[id]; ok {
-				buf, err = field.Decode(buf, field.SetValue(ptr), typ, true, valueLen)
-				if err != nil {
-					return buf, err
-				}
-			} else {
-				buf, err = SkipValue(buf, typ, valueLen)
-				if err != nil {
-					return buf, err
-				}
-			}
-		}
-	}
-
-	typ, idLen, valueLen, buf, err = DecodeType(buf)
+// 跳过未知结构时传入空字段表，普通字段和扩展块仍按相同规则检查边界。
+func decodeDataBody(buf []byte, width uint8, p unsafe.Pointer, fields, extensions map[uint16]Descriptor) ([]byte, error) {
+	buf, err := decodeFields(buf, width, p, fields)
 	if err != nil {
 		return buf, err
 	}
-	if idLen > 0 {
-		count, buf, err = DecodeUint64(buf, valueLen)
+	hasExt, width, buf, err := decodeExtension(buf)
+	if err != nil || !hasExt {
+		return buf, err
+	}
+	return decodeFields(buf, width, p, extensions)
+}
+
+func decodeFields(buf []byte, width uint8, p unsafe.Pointer, fields map[uint16]Descriptor) ([]byte, error) {
+	count, buf, err := DecodeUint64(buf, width)
+	if err != nil {
+		return buf, err
+	}
+	for range count {
+		typ, idLen, valueLen, rest, err := DecodeType(buf)
 		if err != nil {
 			return buf, err
 		}
-		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
-			if err != nil {
-				return buf, err
-			}
-			id, buf, err = DecodeId(buf, idLen)
-			if err != nil {
-				return buf, err
-			}
-
-			if extend, ok := d.extendMap[id]; ok {
-				buf, err = extend.Decode(buf, extend.SetValue(ptr), typ, true, valueLen)
-				if err != nil {
-					return buf, err
-				}
-			} else {
-				buf, err = SkipValue(buf, typ, valueLen)
-				if err != nil {
-					return buf, err
-				}
-			}
+		if idLen == 0 {
+			return buf, errors.New("hbuf: missing field ID")
+		}
+		id, rest, err := DecodeId(rest, idLen)
+		if err != nil {
+			return buf, err
+		}
+		if field, ok := fields[id]; ok {
+			buf, err = field.Decode(rest, field.SetValue(p), typ, true, valueLen)
+		} else {
+			buf, err = SkipValue(rest, typ, valueLen)
+		}
+		if err != nil {
+			return buf, err
 		}
 	}
 	return buf, nil
@@ -492,6 +405,9 @@ func (d *ListDescriptor[T]) Encode(buf []byte, p unsafe.Pointer, id *uint16) []b
 
 	for i := 0; i < len(val); i++ {
 		buf = d.desc.Encode(buf, d.desc.GetValue(unsafe.Pointer(&val[i])), nil)
+		if buf == nil {
+			return nil
+		}
 	}
 	return buf
 }
@@ -505,7 +421,7 @@ func (d *ListDescriptor[T]) Decode(buf []byte, p unsafe.Pointer, typ Type, valRe
 	var idLen uint8
 
 	if valRead {
-		count, buf, err = DecodeUint64(buf, valueLen)
+		count, buf, err = decodeCollectionCount(buf, valueLen, 1)
 		if err != nil {
 			return buf, err
 		}
@@ -516,7 +432,7 @@ func (d *ListDescriptor[T]) Decode(buf []byte, p unsafe.Pointer, typ Type, valRe
 	if p != nil {
 		list := make([]T, count)
 		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
@@ -534,7 +450,7 @@ func (d *ListDescriptor[T]) Decode(buf []byte, p unsafe.Pointer, typ Type, valRe
 		}
 	} else {
 		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
@@ -629,7 +545,13 @@ func (d *MapDescriptor[K, V]) Encode(buf []byte, p unsafe.Pointer, id *uint16) [
 
 	for k, v := range val {
 		buf = d.keyDesc.Encode(buf, d.keyDesc.GetValue(unsafe.Pointer(&k)), nil)
+		if buf == nil {
+			return nil
+		}
 		buf = d.valueDesc.Encode(buf, d.valueDesc.GetValue(unsafe.Pointer(&v)), nil)
+		if buf == nil {
+			return nil
+		}
 	}
 	return buf
 }
@@ -644,7 +566,7 @@ func (d *MapDescriptor[K, V]) Decode(buf []byte, p unsafe.Pointer, typ Type, val
 	var idLen uint8
 
 	if valRead {
-		count, buf, err = DecodeUint64(buf, valueLen)
+		count, buf, err = decodeCollectionCount(buf, valueLen, 2)
 		if err != nil {
 			return buf, err
 		}
@@ -657,15 +579,17 @@ func (d *MapDescriptor[K, V]) Decode(buf []byte, p unsafe.Pointer, typ Type, val
 		for i := uint64(0); i < count; i++ {
 			var k K
 			var v V
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
-			buf, err = d.keyDesc.Decode(buf, d.keyDesc.SetValue(unsafe.Pointer(&k)), typ, idLen == 1, valueLen)
-			if err != nil {
-				return buf, err
+			if idLen > 0 {
+				buf, err = d.keyDesc.Decode(buf, d.keyDesc.SetValue(unsafe.Pointer(&k)), typ, idLen == 1, valueLen)
+				if err != nil {
+					return buf, err
+				}
 			}
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
@@ -684,17 +608,17 @@ func (d *MapDescriptor[K, V]) Decode(buf []byte, p unsafe.Pointer, typ Type, val
 		}
 	} else {
 		for i := uint64(0); i < count; i++ {
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
 			if idLen > 0 {
-				buf, err = d.keyDesc.Decode(buf, nil, typ, true, valueLen)
+				buf, err = d.keyDesc.Decode(buf, nil, typ, idLen == 1, valueLen)
 				if err != nil {
 					return buf, err
 				}
 			}
-			typ, idLen, valueLen, buf, err = DecodeType(buf)
+			typ, idLen, valueLen, buf, err = decodeElementTag(buf)
 			if err != nil {
 				return buf, err
 			}
@@ -992,7 +916,8 @@ func (d *BytesDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead
 			if uint64(len(buf)) < size {
 				return buf, ErrShortBuffer
 			}
-			val = buf[:size]
+			// 保持零拷贝，但 append 不得覆盖后续字段。
+			val = buf[:size:size]
 			buf = buf[size:]
 		}
 	default:
@@ -2237,29 +2162,34 @@ func (d *DoubleDescriptor) SetValue(p unsafe.Pointer) unsafe.Pointer {
 }
 
 func (d *DoubleDescriptor) Encode(buf []byte, p unsafe.Pointer, id *uint16) []byte {
-	var val uint64
+	if p == nil {
+		if id == nil && d.isPtr {
+			return WriterType(buf, TFloat, 0, 1)
+		}
+		return buf
+	}
+	val := *(*float64)(p)
+	bits := math.Float64bits(val)
+	// 解码端将 1~4 字节视为 float32。非零 float64 即使高位全零也至少写 5 字节。
+	width := LengthUint(bits)
+	if bits != 0 && width < 5 {
+		width = 5
+	}
 	if id != nil {
-		if (d.isPtr && p == nil) || (!d.isPtr && (p == nil || *(*float64)(p) == 0)) {
+		if !d.isPtr && val == 0 {
 			return buf
 		}
-
-		val = *(*uint64)(p)
-		buf = WriterType(buf, TFloat, LengthId(*id), LengthUint(val))
+		buf = WriterType(buf, TFloat, LengthId(*id), width)
 		buf = WriterId(buf, *id)
 	} else {
-		if p == nil {
-			if !d.isPtr {
-				return buf
-			}
+		if bits == 0 {
 			return WriterType(buf, TFloat, 0, 1)
 		}
-		val = *(*uint64)(p)
-		if val == 0 {
-			return WriterType(buf, TFloat, 0, 1)
-		}
-		buf = WriterType(buf, TFloat, 1, LengthUint(val))
+		buf = WriterType(buf, TFloat, 1, width)
 	}
-	return EncodeUint64(buf, val)
+	var raw [8]byte
+	binary.LittleEndian.PutUint64(raw[:], bits)
+	return append(buf, raw[:width]...)
 }
 
 func (d *DoubleDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead bool, valueLen uint8) ([]byte, error) {
@@ -2412,7 +2342,7 @@ func (d *FloatDescriptor) Encode(buf []byte, p unsafe.Pointer, id *uint16) []byt
 }
 
 func (d *FloatDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead bool, valueLen uint8) ([]byte, error) {
-	var val float64
+	var val float32
 	var err error
 	switch typ {
 	case TBool:
@@ -2426,7 +2356,7 @@ func (d *FloatDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead
 			if err != nil {
 				return buf, err
 			}
-			val = float64(temp)
+			val = float32(temp)
 		}
 	case TUint:
 		if valRead {
@@ -2435,7 +2365,7 @@ func (d *FloatDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead
 			if err != nil {
 				return buf, err
 			}
-			val = float64(temp)
+			val = float32(temp)
 		}
 	case TFloat:
 		if valRead {
@@ -2445,9 +2375,10 @@ func (d *FloatDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead
 				return buf, err
 			}
 			if valueLen <= 4 {
-				val = float64(math.Float32frombits(uint32(temp)))
+				// 避免经 float64 中转时改变 NaN 的位模式。
+				val = math.Float32frombits(uint32(temp))
 			} else {
-				val = math.Float64frombits(temp)
+				val = float32(math.Float64frombits(temp))
 			}
 		}
 	case TBytes:
@@ -2460,10 +2391,11 @@ func (d *FloatDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead
 			if uint64(len(buf)) < size {
 				return buf, ErrShortBuffer
 			}
-			val, err = strconv.ParseFloat(string(buf[:size]), 32)
+			parsed, err := strconv.ParseFloat(string(buf[:size]), 32)
 			if err != nil {
 				return buf, err
 			}
+			val = float32(parsed)
 			buf = buf[size:]
 		}
 	default:
@@ -2472,9 +2404,9 @@ func (d *FloatDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRead
 
 	if p != nil {
 		if d.isPtr {
-			*(**float32)(p) = new(float32(val))
+			*(**float32)(p) = new(val)
 		} else {
-			*(*float32)(p) = float32(val)
+			*(*float32)(p) = val
 		}
 	}
 	return buf, nil
@@ -2884,11 +2816,14 @@ func (d *DecimalDescriptor) Decode(buf []byte, p unsafe.Pointer, typ Type, valRe
 			if err != nil {
 				return buf, err
 			}
+			f := math.Float64frombits(temp)
 			if valueLen <= 4 {
-				val = decimal.NewFromFloat(float64(math.Float32frombits(uint32(temp))))
-			} else {
-				val = decimal.NewFromFloat(math.Float64frombits(temp))
+				f = float64(math.Float32frombits(uint32(temp)))
 			}
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return buf, errors.New("hbuf: cannot convert non-finite float to decimal")
+			}
+			val = decimal.NewFromFloat(f)
 		}
 	case TBytes:
 		if valRead {

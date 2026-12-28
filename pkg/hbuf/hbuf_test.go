@@ -216,7 +216,7 @@ type HBufTest struct {
 	V38  []*int32                    `json:"v38,omitempty" hbuf:"38"`   //
 	V39  []int64                     `json:"v39,omitempty" hbuf:"39"`   //
 	V40  []*int64                    `json:"v40,omitempty" hbuf:"40"`   //
-	V41  []uint8                     `json:"v41,omitempty" hbuf:"41"`   //
+	V41  TagUint8List                `json:"v41,omitempty" hbuf:"41"`   //
 	V42  []*uint8                    `json:"v42,omitempty" hbuf:"42"`   //
 	V43  []uint16                    `json:"v43,omitempty" hbuf:"43"`   //
 	V44  []*uint16                   `json:"v44,omitempty" hbuf:"44"`   //
@@ -1427,9 +1427,9 @@ var hBufSub1TestDescriptor = hbuf.NewDataDescriptor(0, false, reflect.TypeOf(&hB
 })
 
 type HBufSub1Test struct {
-	HBufBTest   `hbuf:"1"`
-	HBufSubTest `hbuf:"2"`
-	HBufTest    `hbuf:"3"`
+	HBufBTest   `hbuf:"1,ext"`
+	HBufSubTest `hbuf:"2,ext"`
+	HBufTest    `hbuf:"3,ext"`
 
 	V1 int64  `json:"v1,omitempty" hbuf:"1"` //
 	V2 *int64 `json:"v2,omitempty" hbuf:"2"` //

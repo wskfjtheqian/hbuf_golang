@@ -50,7 +50,7 @@ ID 为 `uint16`，小端序，占用 1~2 字节（`WriterId` / `DecodeId`）：`
 
 - **无符号**：`LengthUint` / `EncodeUint64` / `DecodeUint64`，按实际大小 1~8 字节，小端序。
 - **有符号**：`LengthInt` / `WriterInt64` / `DecodeInt64`，1~8 字节小端序，解码时以最高字节做符号扩展。
-- **浮点**：`float32` / `float64` 按 IEEE-754 位模式分别转为 `uint32` / `uint64` 后按无符号变长编码（高位 0 字节自动省略）。
+- **浮点**：解码端按长度区分 IEEE-754 位模式。1~4 字节表示 `float32`，5~8 字节表示 `float64`。非零 `float64` 至少写 5 字节，即使高位全零也要补足。旧编码若已将极小的非零 `float64` 压缩到 4 字节以内，无法再和 `float32` 区分。
 
 ### 各类型字段格式（结构体字段，带 ID）
 
@@ -76,7 +76,7 @@ Data 字段尾部固定跟随一个扩展块，用于继承（extends）场景�
 有扩展:  TAG(TInt, idLen=1, LEN) | COUNT | EXTEND*
 ```
 
-`EXTEND` 与普通字段编码相同（`TAG | ID | VALUE`）。字段与扩展均按 ID 升序写入。
+`EXTEND` 与普通字段编码相同（`TAG | ID | VALUE`）。字段与扩展均按 ID 升序写入，计数只包含实际写入的字段。
 
 ### 元素编码（List 元素、Map 的 Key/Value）
 
@@ -98,9 +98,12 @@ Data 字段尾部固定跟随一个扩展块，用于继承（extends）场景�
 
 ### 时间编码（date）
 
-`time.Time` 编码为 `TBytes` 承载的固定 9 字节小端整数：**42 位秒 + 30 位纳秒**（`EncodeTime` / `DecodeTime`）。
+`time.Time` 编码为 `TBytes` 承载的固定 9 字节小端整数：**42 位秒 + 30 位纳秒**（`EncodeTime` / `DecodeTime`）。Unix 秒数范围为 0 至 2⁴²−1，纳秒范围为 0 至 999999999。超出范围时 `Marshal` 返回错误。非指针零时间仍按空值省略。可选时间请用 `nil` 表示缺失，指向 Go 零时间的非空字段指针超出了秒数范围。
 
 ## 解码规则
+
+- `Unmarshal` 接受一个完整的根对象，空输入保持原有的空操作语义。非空输入中的非法标记、截断或尾随字节会返回错误。解码失败后不要使用已部分写入的目标对象。
+- 列表、映射在分配内存前检查剩余字节能否容纳所有元素标记。解码后的 `[]byte` 与输入共享底层数据，追加字节不会覆盖相邻字段。如需复用输入缓冲区，请先复制要保留的字节字段。
 
 - **跨类型兼容**：数值类描述符（int/uint/float/decimal）均可接受 `TBool / TInt / TUint / TFloat / TBytes` 输入并转换（如 int64 字段可接受字符串数值）；`string` / `[]byte` 字段可接受数值、浮点、布尔输入并转为其文本形式。字段类型演进（如 int8 → int64）无需重建数据。
 - **未知字段跳过**：遇到目标结构中不存在的 ID，按类型走 `SkipValue` 跳过，保证向后兼容。`SkipValue` 按实际编码约定处理：字段为 `TAG | ID | VALUE`；List 元素 / Map 的 Key/Value 为 `TAG | VALUE`（无 ID 字节），`idLen == 1` 表示元素有值，才继续跳过其值部分。
@@ -198,7 +201,7 @@ IDL 类型与 Go 的对应：`int8`→`int8`、`bytes`→`[]byte`、`float`/`dou
 
 ## 性能对比
 
-测试对象：128 个字段、覆盖全部类型的 `HBufTest` 与等价 `ProtoTest`，字段值取各类型边界（整数取 min / max，字符串含空串与 304 字节长串，bytes 含 0x00~0xFF 全字节序列，时间含 9999 年上限，decimal 含大数与极小指数），两侧语义一致（对比基准见 [data_test.go](data_test.go) 的 `TestEncoderDecoder` / `BenchmarkEncoderDecoder`）。
+测试对象：128 个字段、覆盖全部类型的 `HBufTest` 与等价 `ProtoTest`，字段值取各类型边界（整数取 min / max，字符串含空串与 304 字节长串，bytes 含 0x00~0xFF 全字节序列，时间含 9999 年上限，decimal 含大数与极小指数），Proto 时间按微秒记录，HBuf 保留纳秒（对比基准见 [data_test.go](data_test.go) 的 `TestEncoderDecoder` / `BenchmarkEncoderDecoder`）。
 
 ### 序列化体积（字节）
 
@@ -249,7 +252,7 @@ go test -bench BenchmarkEncoderDecoder -benchmem ./pkg/hbuf/   # 性能对比
 |---|---|---|
 | map 元素输出顺序 | `for range` 随机序，字节级不确定 | 按 key 编码字节序升序输出（需同步修改 Go 实现）；或 conformance 只做语义比对 |
 | 时区语义 | 解码返回 `.In(time.Local)` | 建议规范为 UTC 语义，避免跨时区机器解码结果漂移 |
-| 负时间 | `uint64(t.Unix())` 溢出，不支持 | 明确约束：秒必须非负，编码前校验 |
+| 时间范围 | 编码时拒绝无符号 42 位范围外的 Unix 秒数 | 各语言保持相同的上下界检查 |
 | decimal 精度 | shopspring 任意精度 | 各语言精度不同（Python `Decimal` 默认 28 位上下文、JS 无原生 decimal），需规定精度与舍入行为 |
 | 跨类型兼容解码 | 各 Descriptor 的 `Decode` 内 switch-case | 整理成显式转换表，作为各语言实现基准 |
 

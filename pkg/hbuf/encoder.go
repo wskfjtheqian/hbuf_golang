@@ -103,9 +103,15 @@ func EncodeUint64(buf []byte, v uint64) []byte {
 }
 
 // EncodeTime 将时间转换为（42位秒 + 30位纳秒）的 72 位大整数，
-// 并采用你完全相同的小端序（低位在前）风格写入 buf 中。
+// 秒数超出无符号 42 位范围时返回 nil，由各级描述符向上传递给 Marshal。
 func EncodeTime(buf []byte, t *time.Time) []byte {
+	if t == nil {
+		return nil
+	}
 	secs := uint64(t.Unix())
+	if secs >= 1<<42 {
+		return nil
+	}
 	nsec := uint64(t.Nanosecond())
 
 	// ================== 位域拼接 (42位秒 + 30位纳秒) ==================

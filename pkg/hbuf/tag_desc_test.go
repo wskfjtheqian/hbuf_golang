@@ -31,8 +31,7 @@ func newRichTagData() *HBufTest {
 		V31: HBufSubTest{A1: 1, A2: tagPtr(int64(2))},
 		V32: &HBufSubTest{A1: 3},
 		V33: []int8{1, -2}, V34: []*int8{tagPtr(int8(1)), nil},
-		// V41 ([]uint8) 置空：Go 中 []uint8 与 []byte 同型，tag 反射无法区分；
-		// 生成器对 list<uint8> 输出命名类型（见 TestTagNamedUint8List），此处避免歧义。
+		V41: TagUint8List{0, 1, 255},
 		V42: []*uint8{tagPtr(uint8(0))},
 		V53: [][]byte{{1}, nil}, V54: []*[]byte{tagPtr([]byte{9})},
 		V55: []float32{1.5}, V56: []*float32{tagPtr(float32(2.5))},
