@@ -40,6 +40,13 @@ type Router struct {
 
 type Dispatch func(list []Router, index int32) (hrpc.Init, int32)
 
+type startupKey struct{}
+
+// WithStartupContext 标记应用初始化调用。退出信号可中断配置重载，无需提前取消正在处理的请求。
+func WithStartupContext(ctx context.Context, stopping <-chan struct{}) context.Context {
+	return context.WithValue(ctx, startupKey{}, stopping)
+}
+
 type ContextOption func(c *Context)
 
 func WithContextService(service *Service) ContextOption {
@@ -138,12 +145,11 @@ func WithClientOption(options ...hrpc.ClientOption) Option {
 // NewService 创建一个新的Service实例
 func NewService(etcd *hetcd.Etcd, options ...Option) *Service {
 	ret := &Service{
-		etcd:          etcd,
-		install:       make(map[string]*ServerInfo),
-		servers:       make(map[string]*ServerInfo),
-		clients:       make(map[string]*client),
-		httpClient:    make(map[string]remoteClient),
-		waitSubscribe: make(chan bool, 2),
+		etcd:       etcd,
+		install:    make(map[string]*ServerInfo),
+		servers:    make(map[string]*ServerInfo),
+		clients:    make(map[string]*client),
+		httpClient: make(map[string]remoteClient),
 	}
 	// 默认 JSON 编解码，可通过 Option 或 Config.Codec 覆盖
 	ret.serverOptions = []hrpc.ServerOption{
@@ -178,8 +184,9 @@ type Service struct {
 	onRegisterInfo func(info *RegisterInfo)
 	onDeleteInfo   func(info *RegisterInfo)
 
-	isSubscribe   bool
-	waitSubscribe chan bool
+	routesChanged chan struct{} // 仅启动发现期间广播路由变化，发布完成后停止等待。
+	startupDone   <-chan struct{}
+	stopping      <-chan struct{}
 	clientOption  []hrpc.ClientOption
 	serverOptions []hrpc.ServerOption // 重建 rpcServer 时重放的选项（默认 HBuf 编解码 + 用户自定义）
 	httpServer    atomic.Pointer[http.Server]
@@ -261,17 +268,22 @@ func (s *Service) PrepareConfig(ctx context.Context, cfg *Config) (start func() 
 		}
 	}
 
+	discover := cfg.Client != nil && cfg.Client.Find && cfg.Server.Register
+	providesRequired := false
 	for _, item := range cfg.Server.List {
 		if install, ok := s.install[item]; ok {
 			s.rpcServer.Register(install.id, install.name, install.init, install.methods...)
 			// 实例上线前无法从 etcd 发现自身，不能等待自己发布才能初始化。
-			if s.isRequired(install) && cfg.Server.Register && cfg.Client != nil && cfg.Client.Find && len(cfg.Client.Server[item]) == 0 {
-				s.addLocalClient(ctx, install)
+			if discover && s.isRequired(install) {
+				providesRequired = true
+				if len(cfg.Client.Server[item]) == 0 {
+					s.addLocalClient(ctx, install)
+				}
 			}
 		}
 	}
 
-	if cfg.Client != nil && cfg.Client.Find && cfg.Server.Register {
+	if discover {
 		watchCtx, cancel := context.WithCancel(ctx)
 		watch, err := s.discover(watchCtx)
 		if err != nil {
@@ -279,26 +291,29 @@ func (s *Service) PrepareConfig(ctx context.Context, cfg *Config) (start func() 
 			return nil, err
 		}
 		s.discoveryCancel = cancel
-		s.discoveryWG.Go(func() { _ = s.watchDiscovery(watchCtx, watch) })
+		s.lock.Lock()
+		s.routesChanged = make(chan struct{})
+		s.startupDone = watchCtx.Done()
+		s.stopping, _ = ctx.Value(startupKey{}).(<-chan struct{})
+		s.lock.Unlock()
+		s.discoveryWG.Go(func() {
+			defer cancel()
+			_ = s.watchDiscovery(watchCtx, watch)
+		})
 	}
 
-	// 等待必需的服务都获得客户端后再初始化。
-	// checkSubscribe 需持锁调用（与 addHttpClient/addLocalClient 保持一致），
-	// 提前调用一次可覆盖「无已安装服务」或「客户端已就绪」两种立即满足的场景。
-	s.lock.Lock()
-	s.checkSubscribe(ctx)
-	subscribed := s.isSubscribe
-	s.lock.Unlock()
-
-	if !subscribed {
-		select {
-		case <-s.waitSubscribe:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	// 必需服务的提供者先初始化自身，否则互相等待对方发布会阻塞整个集群。
+	// 普通实例仍在 Init 前等待所有必需服务，避免提前执行消息发布等操作。
+	if !providesRequired {
+		if err := s.waitRequired(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if ctx.Value(startupKey{}) == nil {
+		ctx = WithStartupContext(ctx, nil)
 	}
 	if err := s.rpcServer.Init(ctx, cfg.Server.List...); err != nil {
 		return nil, err
@@ -315,7 +330,10 @@ func (s *Service) PrepareConfig(ctx context.Context, cfg *Config) (start func() 
 		}
 		defer func() {
 			if err != nil {
-				_ = s.shutdown(ctx)
+				// 等待依赖时可能已经发布了本实例，用独立期限清理被取消的注册。
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				_ = s.shutdown(cleanup)
 			}
 		}()
 		if err := ctx.Err(); err != nil {
@@ -336,6 +354,13 @@ func (s *Service) PrepareConfig(ctx context.Context, cfg *Config) (start func() 
 			s.keepWG.Go(func() { s.keepSession(keepCtx) })
 			s.keepMu.Unlock()
 		}
+		// 只发布已经完成初始化的 RPC。提供者也必须等齐必需路由才能报告就绪。
+		if providesRequired {
+			if err := s.waitRequired(ctx); err != nil {
+				return err
+			}
+		}
+		s.finishStartup()
 		return nil
 	}, nil
 }
@@ -888,7 +913,7 @@ func (s *Service) addHttpClient(ctx context.Context, install *ServerInfo, addr *
 		host:    addr.Host,
 	})
 
-	s.checkSubscribe(ctx)
+	s.notifyRoutes()
 	return nil
 }
 
@@ -907,7 +932,7 @@ func (s *Service) addLocalClient(ctx context.Context, install *ServerInfo) {
 		Init:    install.init,
 		isLocal: true,
 	})
-	s.checkSubscribe(ctx)
+	s.notifyRoutes()
 	s.lock.Unlock()
 }
 
@@ -921,13 +946,36 @@ func (s *Service) NewMiddleware() hrpc.Middleware {
 
 // GetClient 获取客户端
 func (s *Service) GetClient(name string, dispatch Dispatch) hrpc.Init {
-	s.lock.Lock()
-	defer s.lock.Unlock()
+	return s.getClient(nil, name, dispatch)
+}
 
-	clients, ok := s.clients[name]
-	if !ok || len(clients.list) == 0 {
-		return nil
+// getClient 仅在服务发现启动期间等实际调用的 RPC，直接查询路由时不阻塞。
+func (s *Service) getClient(ctx context.Context, name string, dispatch Dispatch) hrpc.Init {
+	s.lock.Lock()
+	clients := s.clients[name]
+	for clients == nil || len(clients.list) == 0 {
+		changed, done, stopping := s.routesChanged, s.startupDone, s.stopping
+		info := s.install[name]
+		// MQ 回调使用独立上下文，启动阶段也须等必需服务，普通请求不等可选服务。
+		if ctx == nil || changed == nil || info == nil || (ctx.Value(startupKey{}) == nil && !s.isRequired(info)) {
+			s.lock.Unlock()
+			return nil
+		}
+		s.lock.Unlock()
+		hlog.Info(ctx, "Waiting for service to come online: %s", name)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-done:
+			return nil
+		case <-stopping:
+			return nil
+		case <-changed:
+		}
+		s.lock.Lock()
+		clients = s.clients[name]
 	}
+	defer s.lock.Unlock()
 	if dispatch == nil {
 		dispatch = clients.dispatch
 	}
@@ -947,24 +995,57 @@ func (s *Service) isRequired(info *ServerInfo) bool {
 	return info.required
 }
 
-// 检测服务是否未完成订阅。调用方需持有 s.lock。
-func (s *Service) checkSubscribe(ctx context.Context) {
-	if !s.isSubscribe {
-		keys := make([]string, 0, len(s.install))
-		for key, val := range s.install {
-			if s.isRequired(val) {
-				if c := s.clients[key]; c == nil || len(c.list) == 0 {
-					keys = append(keys, key)
+// waitRequired 每次收到通知后重新核对路由，已经下线的客户端不能满足依赖。
+func (s *Service) waitRequired(ctx context.Context) error {
+	stopping, _ := ctx.Value(startupKey{}).(<-chan struct{})
+	for {
+		s.lock.RLock()
+		changed, done := s.routesChanged, s.startupDone
+		var missing []string
+		for name, info := range s.install {
+			if s.isRequired(info) {
+				if c := s.clients[name]; c == nil || len(c.list) == 0 {
+					missing = append(missing, name)
 				}
 			}
 		}
-
-		if len(keys) == 0 {
-			s.isSubscribe = true
-			s.waitSubscribe <- true
-		} else {
-			hlog.Info(ctx, "Waiting for services to come online: %v", keys)
+		s.lock.RUnlock()
+		if len(missing) == 0 {
+			return ctx.Err()
 		}
+		hlog.Info(ctx, "Waiting for services to come online: %v", missing)
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stopping:
+			return context.Canceled
+		case <-done:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return herror.NewError("service discovery stopped during startup")
+		}
+	}
+}
+
+// notifyRoutes 唤醒所有正在等待路由的初始化调用，调用方持有 s.lock。
+func (s *Service) notifyRoutes() {
+	if s.routesChanged != nil {
+		close(s.routesChanged)
+		s.routesChanged = make(chan struct{})
+	}
+}
+
+// finishStartup 启动结束或失败后，缺少路由的普通请求仍然立即返回。
+func (s *Service) finishStartup() {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if s.routesChanged != nil {
+		close(s.routesChanged)
+		s.routesChanged = nil
+		s.startupDone = nil
+		s.stopping = nil
 	}
 }
 
@@ -976,6 +1057,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 // shutdown 释放本轮配置的资源，调用方持有 lifecycle。
 func (s *Service) shutdown(ctx context.Context) error {
+	s.finishStartup()
 	s.prepared.Store(false)
 	s.stopKeepSession()
 	if s.session.Load() != nil {
@@ -1009,8 +1091,6 @@ func (s *Service) shutdown(ctx context.Context) error {
 	pool := s.httpClient
 	s.httpClient = make(map[string]remoteClient)
 	clear(s.clients)
-	s.isSubscribe = false
-	s.waitSubscribe = make(chan bool, 2)
 	s.lock.Unlock()
 	for _, conn := range pool {
 		conn.http.CloseIdleConnections()
@@ -1062,7 +1142,7 @@ func GetClient(ctx context.Context, name string) hrpc.Init {
 	}
 
 	c := val.(*Context)
-	return c.service.GetClient(name, c.dispatch)
+	return c.service.getClient(ctx, name, c.dispatch)
 }
 
 // NewDispatchRandom 随机调度

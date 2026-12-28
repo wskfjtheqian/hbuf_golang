@@ -261,7 +261,7 @@ func (a *App) run(signalCtx context.Context, fn func(context.Context) error) {
 	}
 	go func() {
 		defer finish(started)
-		if startErr = fn(mainCtx); startErr == nil {
+		if startErr = fn(hservice.WithStartupContext(mainCtx, signalCtx.Done())); startErr == nil {
 			// 兼容未显式调用 Init 的应用。
 			startErr = a.publish(mainCtx)
 		}
