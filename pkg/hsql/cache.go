@@ -31,7 +31,7 @@ func ClearCache(ctx context.Context, schema, table string, exec func(ctx context
 		return 0, 0, herror.NewError("no db in context")
 	}
 	if db.GetCache() == nil {
-		return 0, 0, nil
+		return exec(ctx)
 	}
 
 	err = db.GetCache().Del(ctx, schema+"."+table, func(ctx context.Context) (err error) {
