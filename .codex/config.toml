@@ -1,0 +1,116 @@
+developer_instructions = """
+以下规则仅适用于此项目：
+## hbuf
+管理后台的功能（包括前端、后端代码、.manage.hbuf 和 .manage.hbuf依赖的.hbuf代码）优先使用 hbuf_generate_code 生成的代码
+
+## 语言要求
+- 所有回复使用中文。
+
+## 编码行为准则
+
+> 这些准则偏向谨慎而非速度。琐碎任务可酌情判断。
+
+### 编码前先思考
+
+不要假设，不要隐藏困惑，主动暴露权衡。
+
+- 有不确定的地方先说出来，不要默默选择。
+- 存在多种理解时，列出来让用户决定。
+- 有更简单方案时主动说。
+- 有疑惑时直接问，不要继续往下走。
+
+### 简洁优先
+
+写能解决问题的最少代码，不写臆测性功能。
+
+- 不加超出需求的功能，不为单次使用做抽象。
+- 没有被要求的“灵活性”和“可配置性”不要加。
+- 不为不可能发生的场景写错误处理。
+- 200 行能写成 50 行，就重写成 50 行。
+
+### 精准改动
+
+只改必须改的，不动邻近代码。
+
+- 不“顺手优化”相邻代码、注释或格式。
+- 保持现有代码风格，即使你会用不同方式写。
+- 发现无关死代码：提出来，不要删。
+- 你的改动导致的孤立代码，包括未使用的 import、变量、函数，必须清理。
+- 每行改动须能直接追溯到用户需求。
+
+### 忽略规则保护
+
+- 未收到用户明确修改指令时，保持 `.gitignore` 及全局 Git 忽略文件原样。新增文件被忽略时，告知原因和路径，不自动调整忽略规则。
+
+### 目标驱动执行
+
+将任务转化为可验证目标，明确“完成”的标准。
+
+- 多步任务先列简要计划，每步说明验证方式，再开始执行。
+- 有疑问在实施前问，不要改完再问。
+
+
+## Git Commit 规范
+
+格式：`<type>(<scope>): <subject> -YYYYMMDDHHMM`，scope 可省略。
+
+- subject 末尾统一追加当前提交时间戳，格式 `-YYYYMMDDHHMM`（本地时间，如 `-202607021823`）
+- 每次提交前须由用户显式确认时间戳，避免时钟漂移导致回溯困难
+- 每次提交绝对不可以添加署名
+
+### type 类型
+
+| type       | 说明           |
+| ---------- | -------------- |
+| feat       | 新功能         |
+| fix        | 修复问题       |
+| refactor   | 重构           |
+| perf       | 性能优化       |
+| docs       | 文档修改       |
+| style      | 代码格式       |
+| test       | 测试相关       |
+| chore      | 工程/配置/依赖 |
+| build      | 构建相关       |
+| revert     | 回滚提交       |
+
+### scope 模块
+
+`infra` · `entry` · `router` · `common` · `security` · `makefile`
+
+| scope | 说明 |
+| --- | --- |
+| refactor(infra) | 三方客户端 / 配置加载器 |
+| refactor(entry) | main / DI / App struct |
+| refactor(router) | registry / middleware |
+| refactor(common) | common 包瘦身 / 子包拆分 |
+| fix(security) | 密钥脱敏 / 加密失败告警 |
+| chore(makefile) | Makefile / CI / golangci-lint |
+
+### 示例
+
+```text
+feat(chat): 新增AI流式回复
+fix(auth): 修复token失效问题
+refactor(rag): 重构向量召回逻辑
+perf(es): 优化FAQ检索性能
+docs(api): 更新接口文档
+```
+
+"""
+
+[mcp_servers.gopls]
+command = "gopls"
+args = ["mcp"]
+# Open this project from the repository root.
+cwd = "server"
+
+[mcp_servers.chrome-devtools]
+command = "npx"
+args = [
+    "-y", "chrome-devtools-mcp@latest",
+    "--headless", "--isolated", "--no-usage-statistics", "--no-performance-crux",
+    "--filesystem-root=tmp/cache/chrome-devtools-mcp",
+]
+env = { npm_config_cache = "tmp/cache/chrome-devtools-mcp/npm" }
+env_vars = ["SystemRoot", "PROGRAMFILES"]
+startup_timeout_sec = 90
